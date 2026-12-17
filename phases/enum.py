@@ -25,6 +25,7 @@ Solo cuando esta fase termina se pasa a la búsqueda de exploits/CVEs.
 Uso directo:
     python3 phases/enum.py 10.10.11.x            # enumera TODOS los servicios detectados
     python3 phases/enum.py 10.10.11.x --service http --port 80   # solo uno
+    python3 phases/enum.py 10.10.11.x --service ad --users-file users.txt --force
 """
 
 from __future__ import annotations
@@ -1910,28 +1911,53 @@ def _parse_asrep_usernames(lines: list[str], candidates: list[str], domain: str)
     return found
 
 
-def _load_ad_candidate_users(ad: dict, limit: int) -> list[str]:
+def _normalize_ad_username(raw: str) -> str:
+    """Normaliza una línea de lista de usuarios (DOMINIO\\user, user@dom, user:pass...)."""
+    name = (raw or "").strip()
+    if not name or name.startswith("#"):
+        return ""
+    name = name.split()[0]
+    name = name.split(":", 1)[0].strip()
+    if "\\" in name:
+        name = name.rsplit("\\", 1)[-1].strip()
+    if "@" in name:
+        name = name.split("@", 1)[0].strip()
+    if not name or " " in name or "/" in name or "\\" in name:
+        return ""
+    return name
+
+
+def _load_ad_candidate_users(
+    ad: dict, limit: int, users_file: str | None = None,
+) -> list[str]:
     users: list[str] = []
-    _add_unique(users, ad.get("users", []), limit=limit)
-    env = os.environ.get("HOPRECON_AD_USER_WORDLIST", "").strip()
-    paths = [env] if env else AD_USER_WORDLIST_CANDIDATES
-    for path in paths:
-        for name in _read_wordlist(path, limit=limit):
-            name = name.split(":", 1)[0].strip()
-            if not name or " " in name or "/" in name or "\\" in name:
-                continue
-            _add_unique(users, [name], limit=limit)
+    if users_file:
+        for raw in _read_wordlist(users_file, limit=limit):
+            name = _normalize_ad_username(raw)
+            if name:
+                _add_unique(users, [name], limit=limit)
             if len(users) >= limit:
                 break
-        if env:
-            break
+    _add_unique(users, ad.get("users", []), limit=limit)
+    if not users_file:
+        env = os.environ.get("HOPRECON_AD_USER_WORDLIST", "").strip()
+        paths = [env] if env else AD_USER_WORDLIST_CANDIDATES
+        for path in paths:
+            for raw in _read_wordlist(path, limit=limit):
+                name = _normalize_ad_username(raw)
+                if name:
+                    _add_unique(users, [name], limit=limit)
+                if len(users) >= limit:
+                    break
+            if env:
+                break
     _add_unique(users, AD_BUILTIN_USERS, limit=limit)
     return users[:limit]
 
 
 def _run_asrep(
     ip: str, s: dict, label: str, ad: dict, domain: str,
-    ports: set[int], services: set[str],
+    ports: set[int], services: set[str], users_file: str | None = None,
 ) -> None:
     if not domain:
         return
@@ -1942,8 +1968,18 @@ def _run_asrep(
     if not script:
         ad["notes"].append("GetNPUsers.py (impacket) no disponible; se omite AS-REP roasting")
         return
+    known_users = (users_file or os.environ.get("HOPRECON_AD_USERS_FILE", "")).strip()
+    if known_users:
+        known_users = os.path.expanduser(known_users)
+        if not os.path.isfile(known_users):
+            ad["notes"].append(
+                f"Fichero de usuarios no encontrado: {known_users}; se usa la lista por defecto"
+            )
+            known_users = ""
     limit = _env_int("HOPRECON_AD_USER_LIMIT", 200)
-    candidates = _load_ad_candidate_users(ad, limit)
+    candidates = _load_ad_candidate_users(ad, limit, known_users or None)
+    if known_users:
+        ad["notes"].append(f"AS-REP: usando lista de usuarios {known_users}")
     if not candidates:
         return
     tmp = tempfile.NamedTemporaryFile("w", delete=False, suffix=".txt", prefix="hoprecon-ad-users-")
@@ -1989,7 +2025,7 @@ def _run_asrep(
         )
 
 
-def enum_ad(ip: str, s: dict) -> None:
+def enum_ad(ip: str, s: dict, users_file: str | None = None) -> None:
     label = "enum_ad"
     ad = _ad_state(s)
     ports, services = _ad_port_info(s)
@@ -2119,7 +2155,7 @@ def enum_ad(ip: str, s: dict) -> None:
     )
 
     # 4) AS-REP roasting sin credenciales (GetNPUsers + lista de usuarios).
-    _run_asrep(ip, s, label, ad, domain, ports, services)
+    _run_asrep(ip, s, label, ad, domain, ports, services, users_file=users_file)
 
     # 5) Resumen en raw y hallazgos.
     summary_lines = [
@@ -2329,7 +2365,13 @@ DISPATCH = {
 }
 
 
-def run(ip: str, only_service: str | None = None, only_port: int | None = None, force: bool = False) -> dict:
+def run(
+    ip: str,
+    only_service: str | None = None,
+    only_port: int | None = None,
+    force: bool = False,
+    users_file: str | None = None,
+) -> dict:
     s = st.load(ip)
     ports = s.get("ports", [])
     if not ports:
@@ -2382,7 +2424,7 @@ def run(ip: str, only_service: str | None = None, only_port: int | None = None, 
             print("[enum] enum_ad ya hecho, salto")
         else:
             print("[enum] enumeración Active Directory (LDAP/Kerberos/SMB)...")
-            enum_ad(ip, s)
+            enum_ad(ip, s, users_file=users_file)
             st.save(ip, s)
 
     print(f"[enum] hecho. Estado actualizado en {st.target_dir(ip) / 'state.json'}")
@@ -2399,7 +2441,16 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, help="enumerar solo este puerto")
     parser.add_argument("--force", action="store_true", help="repite la enumeración aunque ya estuviera marcada como hecha")
     parser.add_argument("--domain", help="dominio base para vhosts/subdominios (equivale a HOPRECON_DOMAIN)")
+    parser.add_argument(
+        "--users-file", "--userlist", dest="users_file", default=None,
+        help="fichero con usuarios conocidos (uno por línea) para AD/AS-REP; equivale a HOPRECON_AD_USERS_FILE",
+    )
     args = parser.parse_args()
     if args.domain:
         os.environ["HOPRECON_DOMAIN"] = args.domain.strip().strip(".")
-    run(args.ip, args.service, args.port, force=args.force)
+    users_file = None
+    if args.users_file:
+        users_file = os.path.expanduser(args.users_file)
+        if not os.path.isfile(users_file):
+            parser.error(f"no existe el fichero de usuarios: {args.users_file}")
+    run(args.ip, args.service, args.port, force=args.force, users_file=users_file)

@@ -69,7 +69,11 @@ Pipeline fijo de `orchestrator.py`:
        falta, y parseo de `enum4linux`/`smbclient` ya ejecutados (incluye
        recursos compartidos).
      - **AS-REP Roasting** sin credenciales con `GetNPUsers.py` (impacket) si
-       Kerberos está abierto y hay dominio/lista de usuarios.
+       Kerberos está abierto y hay dominio/lista de usuarios. Si ya conoces
+       usuarios, pásalos con `--users-file usuarios.txt` (o
+       `HOPRECON_AD_USERS_FILE`): se prueban primero (se normalizan
+       `DOMINIO\usuario`, `usuario@dominio`, `usuario:pass` y comentarios `#`)
+       y se aplica a todos los objetivos del orquestador.
      - Revisa también la firma SMB (`smb2-security-mode`) y avisa si es débil.
      También puedes forzarlo con `--service ad`.
    - **FTP**: login anónimo con `ftplib` de la librería estándar.
@@ -244,6 +248,12 @@ hoprecon 10.10.11.x --model llama3
 # Forzar una herramienta y una wordlist concreta
 HOPRECON_DIR_TOOL=gobuster HOPRECON_WORDLIST=/ruta/wordlist.txt \
   hoprecon 10.10.11.x --force-enum
+
+# Lista de usuarios conocidos para AD/AS-REP (se aplica a todos los objetivos)
+hoprecon 10.10.11.x --users-file usuarios.txt
+
+# Forzar solo la enumeración AD con tu lista de usuarios
+python3 phases/enum.py 10.10.11.x --service ad --users-file usuarios.txt --force
 ```
 
 **Dónde se guardan los resultados:** en `./targets/<objetivo>/` del
@@ -270,6 +280,7 @@ hoprecon <ip|host> [<ip|host> ...] [opciones]
 | `--model MODELO` | Modelo de Ollama a usar. Por defecto, el de `lib/ollama_client.py` o `HOPRECON_OLLAMA_MODEL`. |
 | `--no-llm` | No llama a Ollama; hace recon/enum/exploit_search/report y para. |
 | `--domain DOMINIO` | Dominio base para probar vhosts/subdominios (ej. `target.htb`). Equivale a `HOPRECON_DOMAIN`. |
+| `--users-file FICHERO` / `--userlist FICHERO` | Fichero con usuarios conocidos (uno por línea) para AD/AS-REP. Se aplica a todos los objetivos. Equivale a `HOPRECON_AD_USERS_FILE`. |
 | `-h`, `--help` | Muestra la ayuda. |
 
 #### `phases/recon.py`
@@ -286,7 +297,7 @@ python3 phases/recon.py <ip>
 #### `phases/enum.py`
 
 ```bash
-python3 phases/enum.py <ip> [--service SERVICIO] [--port PUERTO] [--force] [--domain DOMINIO]
+python3 phases/enum.py <ip> [--service SERVICIO] [--port PUERTO] [--force] [--domain DOMINIO] [--users-file FICHERO]
 ```
 
 | Parámetro | Descripción |
@@ -296,6 +307,7 @@ python3 phases/enum.py <ip> [--service SERVICIO] [--port PUERTO] [--force] [--do
 | `--port PUERTO` | Enumera solo ese puerto. |
 | `--force` | Repite la enumeración aunque ya estuviera marcada como hecha. |
 | `--domain DOMINIO` | Dominio base para vhosts/subdominios. |
+| `--users-file FICHERO` / `--userlist FICHERO` | Fichero con usuarios conocidos (uno por línea) para AD/AS-REP. Equivale a `HOPRECON_AD_USERS_FILE`. |
 | `-h`, `--help` | Muestra la ayuda. |
 
 #### `phases/exploit_assist.py`
@@ -362,7 +374,8 @@ python3 phases/report.py <ip>
 | `HOPRECON_FALLBACK_PATHS` | `2000` | Rutas a probar en el sondeo Python si no hay herramienta. |
 | `HOPRECON_RAW_MAX_LINES` | `4000` | Líneas máximas que se guardan en `raw/` para herramientas de directorios. |
 | `HOPRECON_OS_DETECT` | `0` | `1` fuerza `nmap -O --osscan-limit` solo si `-sV`/`-sC` no identificaron el OS (añade tiempo). |
-| `HOPRECON_AD_USER_WORDLIST` | Autodetección (SecLists/nmap) | Wordlist de usuarios para AS-REP roasting (`GetNPUsers.py`). |
+| `HOPRECON_AD_USERS_FILE` | — | Fichero con usuarios conocidos (uno por línea) para AD/AS-REP; tiene prioridad y equivale a `--users-file`. |
+| `HOPRECON_AD_USER_WORDLIST` | Autodetección (SecLists/nmap) | Wordlist de usuarios para AS-REP roasting (`GetNPUsers.py`) si no se pasa `--users-file`/`HOPRECON_AD_USERS_FILE`. |
 | `HOPRECON_AD_USER_LIMIT` | `200` | Máximo de usuarios a probar en AS-REP roasting. |
 | `HOPRECON_AD_KERB_TIMEOUT` | `120` | Timeout (s) de `GetNPUsers.py`. |
 | `HOPRECON_AD_RID_MAX` | `2000` | RID máximo para `lookupsid.py` si se usa como fallback. |
@@ -510,6 +523,10 @@ Fixed `orchestrator.py` pipeline:
        (including SMB shares).
      - **AS-REP Roasting** without credentials using impacket
        `GetNPUsers.py` when Kerberos is open and a domain/user list is known.
+       If you already know usernames, pass them with `--users-file users.txt`
+       (or `HOPRECON_AD_USERS_FILE`): they are tried first (`DOMAIN\user`,
+       `user@domain`, `user:pass` and `#` comments are normalized) and the
+       option applies to every orchestrator target.
      - SMB signing status (`smb2-security-mode`) with a weak-signing finding.
      You can also force it with `--service ad`.
    - **FTP**: anonymous login using stdlib `ftplib`.
@@ -681,6 +698,12 @@ hoprecon 10.10.11.x --model llama3
 # Force a tool and a specific wordlist
 HOPRECON_DIR_TOOL=gobuster HOPRECON_WORDLIST=/path/wordlist.txt \
   hoprecon 10.10.11.x --force-enum
+
+# Known username list for AD/AS-REP (applies to every target)
+hoprecon 10.10.11.x --users-file users.txt
+
+# Run only AD enumeration with your user list
+python3 phases/enum.py 10.10.11.x --service ad --users-file users.txt --force
 ```
 
 **Where results go:** `./targets/<target>/` in the directory you run
@@ -707,6 +730,7 @@ hoprecon <ip|host> [<ip|host> ...] [options]
 | `--model MODEL` | Ollama model to use. Defaults to `lib/ollama_client.py` or `HOPRECON_OLLAMA_MODEL`. |
 | `--no-llm` | Skip Ollama; run recon/enum/exploit_search/report and stop. |
 | `--domain DOMAIN` | Base domain for vhost/subdomain testing (e.g. `target.htb`). Equivalent to `HOPRECON_DOMAIN`. |
+| `--users-file FILE` / `--userlist FILE` | Known usernames file (one per line) for AD/AS-REP. Applies to every target. Equivalent to `HOPRECON_AD_USERS_FILE`. |
 | `-h`, `--help` | Show help. |
 
 #### `phases/recon.py`
@@ -723,7 +747,7 @@ python3 phases/recon.py <ip>
 #### `phases/enum.py`
 
 ```bash
-python3 phases/enum.py <ip> [--service SERVICE] [--port PORT] [--force] [--domain DOMAIN]
+python3 phases/enum.py <ip> [--service SERVICE] [--port PORT] [--force] [--domain DOMAIN] [--users-file FILE]
 ```
 
 | Option | Description |
@@ -733,6 +757,7 @@ python3 phases/enum.py <ip> [--service SERVICE] [--port PORT] [--force] [--domai
 | `--port PORT` | Enumerate only that port. |
 | `--force` | Re-run enumeration even if already marked as done. |
 | `--domain DOMAIN` | Base domain for vhosts/subdomains. |
+| `--users-file FILE` / `--userlist FILE` | Known usernames file (one per line) for AD/AS-REP. Equivalent to `HOPRECON_AD_USERS_FILE`. |
 | `-h`, `--help` | Show help. |
 
 #### `phases/exploit_assist.py`
@@ -799,7 +824,8 @@ python3 phases/report.py <ip>
 | `HOPRECON_FALLBACK_PATHS` | `2000` | Paths to probe in the Python fallback when no tool is available. |
 | `HOPRECON_RAW_MAX_LINES` | `4000` | Maximum lines saved to `raw/` for directory tools. |
 | `HOPRECON_OS_DETECT` | `0` | `1` forces `nmap -O --osscan-limit` only when `-sV`/`-sC` did not identify the OS (adds time). |
-| `HOPRECON_AD_USER_WORDLIST` | Auto-detect (SecLists/nmap) | Username wordlist for AS-REP roasting (`GetNPUsers.py`). |
+| `HOPRECON_AD_USERS_FILE` | — | Known usernames file (one per line) for AD/AS-REP; takes priority and is equivalent to `--users-file`. |
+| `HOPRECON_AD_USER_WORDLIST` | Auto-detect (SecLists/nmap) | Username wordlist for AS-REP roasting (`GetNPUsers.py`) when `--users-file`/`HOPRECON_AD_USERS_FILE` is not set. |
 | `HOPRECON_AD_USER_LIMIT` | `200` | Maximum number of usernames to test for AS-REP roasting. |
 | `HOPRECON_AD_KERB_TIMEOUT` | `120` | `GetNPUsers.py` timeout (s). |
 | `HOPRECON_AD_RID_MAX` | `2000` | Maximum RID for `lookupsid.py` when used as fallback. |

@@ -19,6 +19,9 @@ cualquier directorio sin mezclar todos los targets en una única carpeta.
 
 Puedes cambiar la raíz de salida con HOPRECON_TARGETS_DIR=/ruta/a/targets.
 
+Si conoces usuarios de Active Directory, pásalos con --users-file (o
+HOPRECON_AD_USERS_FILE): se usarán en AS-REP roasting para todos los objetivos.
+
 Flujo por cada objetivo:
   1. recon.py           -> nmap fast + full (incluye OS de -sV/-sC y datos SMB/LDAP)
   2. enum.py             -> enumeración determinista por servicio (reglas fijas,
@@ -120,12 +123,13 @@ def pipeline_fixed(
     model: str | None,
     force_enum: bool = False,
     no_llm: bool = False,
+    users_file: str | None = None,
 ) -> None:
     print(f"\n=== {ip}: fase 1/5 recon ===")
     recon.run(ip)
 
     print(f"\n=== {ip}: fase 2/5 enum (servicios + web + dirs/vhosts + AD si aplica) ===")
-    enum_phase.run(ip, force=force_enum)
+    enum_phase.run(ip, force=force_enum, users_file=users_file)
 
     print(f"\n=== {ip}: fase 3/5 exploit_search ===")
     exploit_assist.search_candidates(ip)
@@ -164,6 +168,7 @@ def pipeline_auto(
     model: str | None,
     force_enum: bool = False,
     no_llm: bool = False,
+    users_file: str | None = None,
 ) -> None:
     """
     Igual que pipeline_fixed pero, tras el primer paso, sigue preguntando
@@ -173,7 +178,9 @@ def pipeline_auto(
     exploit_assist.py --run-msf.
     """
     if no_llm:
-        pipeline_fixed(ip, model, force_enum=force_enum, no_llm=True)
+        pipeline_fixed(
+            ip, model, force_enum=force_enum, no_llm=True, users_file=users_file
+        )
         return
 
     print(f"\n=== {ip}: recon inicial ===")
@@ -215,7 +222,9 @@ def pipeline_auto(
             service = action[len("enum_"):]
             if service == "generic":
                 service = None
-            enum_phase.run(ip, only_service=service, force=force_enum)
+            enum_phase.run(
+                ip, only_service=service, force=force_enum, users_file=users_file
+            )
         elif action == "exploit_search":
             exploit_assist.search_candidates(ip)
 
@@ -245,6 +254,10 @@ def main() -> None:
         "--domain", default=None,
         help="dominio base para probar vhosts/subdominios (ej. target.htb); equivale a HOPRECON_DOMAIN",
     )
+    parser.add_argument(
+        "--users-file", "--userlist", dest="users_file", default=None,
+        help="fichero con usuarios conocidos (uno por línea) para AD/AS-REP; se aplica a todos los objetivos",
+    )
     args = parser.parse_args()
 
     if not args.targets and not args.targets_file:
@@ -252,6 +265,12 @@ def main() -> None:
 
     if args.domain:
         os.environ["HOPRECON_DOMAIN"] = args.domain.strip().strip(".")
+
+    users_file = None
+    if args.users_file:
+        users_file = os.path.expanduser(args.users_file)
+        if not os.path.isfile(users_file):
+            parser.error(f"no existe el fichero de usuarios: {args.users_file}")
 
     targets = expand_targets(args.targets, args.targets_file)
     if not targets:
@@ -263,9 +282,15 @@ def main() -> None:
 
     for ip in targets:
         if args.auto:
-            pipeline_auto(ip, args.model, force_enum=args.force_enum, no_llm=args.no_llm)
+            pipeline_auto(
+                ip, args.model, force_enum=args.force_enum,
+                no_llm=args.no_llm, users_file=users_file,
+            )
         else:
-            pipeline_fixed(ip, args.model, force_enum=args.force_enum, no_llm=args.no_llm)
+            pipeline_fixed(
+                ip, args.model, force_enum=args.force_enum,
+                no_llm=args.no_llm, users_file=users_file,
+            )
 
 
 if __name__ == "__main__":
