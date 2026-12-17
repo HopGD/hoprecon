@@ -336,6 +336,7 @@ python3 phases/report.py <ip>
 | `HOPRECON_DNS_LIMIT` | `300` | Nombres a resolver por DNS por dominio. |
 | `HOPRECON_DNS` | `1` | `0` desactiva el brute force DNS de subdominios. |
 | `HOPRECON_FALLBACK_PATHS` | `2000` | Rutas a probar en el sondeo Python si no hay herramienta. |
+| `HOPRECON_RAW_MAX_LINES` | `4000` | Líneas máximas que se guardan en `raw/` para herramientas de directorios. |
 | `HOPRECON_OLLAMA_URL` | `http://localhost:11434/api/generate` | URL completa de la API de Ollama. Tiene prioridad sobre `OLLAMA_HOST`. |
 | `OLLAMA_HOST` | — | Alternativa a `HOPRECON_OLLAMA_URL`; acepta `host:puerto` o una URL. |
 | `HOPRECON_OLLAMA_MODEL` | El de `lib/ollama_client.py` | Modelo por defecto si no se pasa `--model`. |
@@ -734,6 +735,7 @@ python3 phases/report.py <ip>
 | `HOPRECON_DNS_LIMIT` | `300` | Names to resolve by DNS per domain. |
 | `HOPRECON_DNS` | `1` | `0` disables DNS subdomain brute force. |
 | `HOPRECON_FALLBACK_PATHS` | `2000` | Paths to probe in the Python fallback when no tool is available. |
+| `HOPRECON_RAW_MAX_LINES` | `4000` | Maximum lines saved to `raw/` for directory tools. |
 | `HOPRECON_OLLAMA_URL` | `http://localhost:11434/api/generate` | Full Ollama API URL. Takes precedence over `OLLAMA_HOST`. |
 | `OLLAMA_HOST` | — | Alternative to `HOPRECON_OLLAMA_URL`; accepts `host:port` or a URL. |
 | `HOPRECON_OLLAMA_MODEL` | `lib/ollama_client.py` default | Default model when `--model` is not passed. |

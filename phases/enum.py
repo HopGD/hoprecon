@@ -51,6 +51,7 @@ import os
 import re
 import socket
 import ssl
+import tempfile
 import urllib.error
 import urllib.request
 import uuid
@@ -170,6 +171,39 @@ def _read_wordlist(path: str | None, limit: int) -> list[str]:
     return items
 
 
+def _tool_wordlist(path: str) -> str:
+    """Copia la wordlist sin comentarios ni líneas vacías para herramientas externas.
+
+    wfuzz/ffuf/etc. no ignoran las líneas que empiezan por '#': las mandan como
+    payload y pueden generar falsos positivos. Reutilizamos la copia mientras
+    la wordlist original no cambie.
+    """
+    try:
+        info = os.stat(path)
+    except OSError:
+        return path
+    key = hashlib.sha1(
+        f"{os.path.abspath(path)}:{info.st_mtime_ns}:{info.st_size}".encode()
+    ).hexdigest()[:16]
+    cache_dir = os.path.join(tempfile.gettempdir(), "hoprecon-wordlists")
+    clean_path = os.path.join(cache_dir, f"{key}.txt")
+    if os.path.exists(clean_path):
+        return clean_path
+    try:
+        os.makedirs(cache_dir, exist_ok=True)
+        tmp = f"{clean_path}.{os.getpid()}.tmp"
+        with open(path, "r", errors="replace") as src, open(tmp, "w", encoding="utf-8") as dst:
+            for line in src:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                dst.write(line + "\n")
+        os.replace(tmp, clean_path)
+        return clean_path
+    except OSError:
+        return path
+
+
 def _resolve_dir_tool() -> tuple[str | None, str | None]:
     """Devuelve (herramienta, aviso). Permite forzar con HOPRECON_DIR_TOOL."""
     preferred = os.environ.get("HOPRECON_DIR_TOOL", "").strip().lower()
@@ -213,7 +247,8 @@ def _is_ip(value: str) -> bool:
 
 
 def _clean(text: str) -> str:
-    return ANSI_RE.sub("", text or "")
+    text = ANSI_RE.sub("", text or "")
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 # ---------------------------------------------------------------------------
@@ -659,7 +694,7 @@ def _dir_tool_command(
             cmd += f" -fs {wl_size}"
         return cmd, tool
     if tool == "wfuzz":
-        cmd = f"wfuzz -w {q_wl} --hc 404,429 -t 40 -u {fuzz_url}{host_opt}{tls}"
+        cmd = f"wfuzz -w {q_wl} -o raw --hc 404,429 -t 40 -u {fuzz_url}{host_opt}{tls}"
         if wl_size is not None:
             cmd += f" --hh {wl_size}"
         return cmd, tool
@@ -766,6 +801,39 @@ def _fallback_path_probe(
     return hits
 
 
+_RAW_NOISE_PATTERNS = {
+    "gobuster": re.compile(r"\(Status:\s*(?:404|429)\)"),
+    "feroxbuster": re.compile(r"^(?:404|429)\s+"),
+    "ffuf": re.compile(r"\[Status:\s*(?:404|429),"),
+    "wfuzz": re.compile(r"^\s*\d+:\s+(?:C=)?(?:404|429)\b"),
+    "dirb": re.compile(r"\(CODE:(?:404|429)\|"),
+    "dirsearch": re.compile(r"(?:\[Status:\s*(?:404|429),|^(?:404|429)\s+-)"),
+}
+
+
+def _filter_dir_raw(tool: str, text: str) -> str:
+    """Limpia la salida de la herramienta y elimina ruido 404/429 antes de guardarla."""
+    clean = _clean(text)
+    noise = _RAW_NOISE_PATTERNS.get(tool)
+    lines: list[str] = []
+    for line in clean.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if noise and noise.search(stripped):
+            continue
+        # Líneas de control/progreso que quedan tras limpiar ANSI.
+        if stripped in ("[0K", "[1A", "[0K[1A"):
+            continue
+        lines.append(line.rstrip())
+    max_lines = _env_int("HOPRECON_RAW_MAX_LINES", 4000)
+    original = len(lines)
+    if original > max_lines:
+        lines = lines[:max_lines]
+        lines.append(f"... [salida truncada: {original} líneas originales]")
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
 def _enum_directories(
     ip: str,
     port: int,
@@ -808,14 +876,16 @@ def _enum_directories(
         )
         return _fallback_path_probe(ip, port, base_url, label, s, host_header, wildcard)
 
-    cmd, parser_key = _dir_tool_command(tool, base_url, wordlist, is_https, host_header, wildcard)
+    tool_wl = _tool_wordlist(wordlist)
+    cmd, parser_key = _dir_tool_command(tool, base_url, tool_wl, is_https, host_header, wildcard)
     extra = f" [Host: {host_header}]" if host_header else ""
     print(f"[enum] {tool} ({wordlist}){extra}...")
     if timeout is None:
         timeout = _env_int("HOPRECON_DIR_TIMEOUT", 600)
     res = run_command(cmd, timeout=timeout)
     combined = (res.stdout or "") + "\n" + (res.stderr or "")
-    st.save_raw(ip, f"{tool}_{port}{'_' + host_header if host_header else ''}.txt", combined)
+    raw_filtered = _filter_dir_raw(tool, combined)
+    st.save_raw(ip, f"{tool}_{port}{'_' + host_header if host_header else ''}.txt", raw_filtered)
     st.log_command(s, label, cmd, res.returncode)
 
     hits = _filter_hits(_parse_dir_hits(parser_key, combined), wildcard)
@@ -961,6 +1031,10 @@ def _enum_vhosts(
     def probe(name: str):
         sig = _probe_vhost(base_url, name)
         if not sig:
+            return None
+        # Un Host con sintaxis inválida suele devolver 400 (p.ej. "1" o
+        # "gc._msdcs"). No es un vhost, es el servidor rechazando la cabecera.
+        if sig["status"] in (400, 414, 431):
             return None
         if _sig_equal(sig, baseline):
             return None
@@ -1136,6 +1210,15 @@ def _fuzz_vhosts(
         if done >= max_fuzz:
             break
         if not host or host == primary_host:
+            continue
+        entry = next(
+            (
+                v for v in s.get("vhosts", [])
+                if v.get("port") == port and v.get("host") == host
+            ),
+            None,
+        )
+        if entry and entry.get("status") in (400, 414, 431):
             continue
         print(f"[enum] fuzzing vhost {host}...")
         _enum_directories(
