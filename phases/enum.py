@@ -55,13 +55,14 @@ import re
 import socket
 import ssl
 import tempfile
+import time
 import urllib.error
 import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urljoin, urlparse
 
-from lib import state as st
+from lib import proxy, state as st
 from lib.exec_cmd import find_first_file, quote, run_command, tool_available
 
 WORDLIST_CANDIDATES = [
@@ -132,6 +133,13 @@ COMMON_DOMAINS = {"localhost", "local", "localdomain"}
 
 DIR_TOOL_ORDER = ("gobuster", "feroxbuster", "ffuf", "wfuzz", "dirb", "dirsearch")
 
+RECURSE_STATUSES = {200, 204, 301, 302, 307, 401, 403}
+RECURSE_SKIP_DIRS = {
+    "css", "js", "images", "img", "static", "assets", "fonts", "media",
+    "icons", "styles", "scripts", "server-status", "server-info", "health",
+    "status",
+}
+
 AD_PORTS = {88, 389, 464, 636, 3268, 3269}
 AD_SERVICES = {"kerberos-sec", "kerberos", "kpasswd", "ldap", "ldaps", "ldapssl"}
 NON_AD_DOMAINS = {"", "WORKGROUP", "LOCAL", "LOCALDOMAIN"}
@@ -157,6 +165,51 @@ def _env_int(name: str, default: int) -> int:
         return int(os.environ.get(name, str(default)))
     except ValueError:
         return default
+
+
+def _threads() -> int:
+    """Hilos de las herramientas. En modo máscara baja por defecto a 10."""
+    raw = os.environ.get("HOPRECON_THREADS", "").strip()
+    if raw.isdigit():
+        return max(1, int(raw))
+    if proxy.active():
+        raw = os.environ.get("HOPRECON_PROXY_THREADS", "10").strip()
+        return max(1, int(raw)) if raw.isdigit() else 10
+    return 40
+
+
+def _delay_seconds() -> float:
+    """Delay entre peticiones. Acepta segundos (`0.5`) o milisegundos (`500ms`)."""
+    raw = os.environ.get("HOPRECON_DELAY", "").strip().lower()
+    if not raw:
+        return 0.0
+    try:
+        if raw.endswith("ms"):
+            return max(0.0, float(raw[:-2]) / 1000.0)
+        return max(0.0, float(raw))
+    except ValueError:
+        return 0.0
+
+
+def _delay_opt(tool: str) -> str:
+    """Flag de delay específico de cada herramienta, si se pidió HOPRECON_DELAY."""
+    delay = _delay_seconds()
+    if delay <= 0:
+        return ""
+    ms = max(1, int(delay * 1000))
+    if tool == "gobuster":
+        return f" --delay {ms}ms"
+    if tool == "feroxbuster":
+        return f" --rate-limit {max(1, int(1 / delay))}"
+    if tool == "ffuf":
+        return f" -p {delay}"
+    if tool == "wfuzz":
+        return f" -s {delay}"
+    if tool == "dirb":
+        return f" -z {ms}"
+    if tool == "dirsearch":
+        return f" --delay={delay}"
+    return ""
 
 
 def _resolve_wordlist() -> str | None:
@@ -220,6 +273,72 @@ def _tool_wordlist(path: str) -> str:
         return clean_path
     except OSError:
         return path
+
+
+def _extensions() -> list[str]:
+    raw = os.environ.get(
+        "HOPRECON_EXTENSIONS", "php,html,htm,txt,json,bak,old,zip"
+    ).strip()
+    if not raw:
+        return []
+    return [e.strip().lstrip(".") for e in raw.split(",") if e.strip()]
+
+
+def _extension_wordlist(
+    path: str,
+    limit: int,
+    extensions: list[str] | None = None,
+) -> str:
+    """Wordlist ampliada: cada palabra, sola y con cada extensión.
+
+    Se usa para recursión y para la pasada de extensiones del sitio principal.
+    Así una misma herramienta (wfuzz, gobuster, etc.) encuentra tanto
+    subdirectorios (`admin/`) como ficheros (`index.php`, `backup.zip`).
+    """
+    clean = _tool_wordlist(path)
+    exts = [e for e in (extensions if extensions is not None else _extensions()) if e]
+    if limit <= 0:
+        limit = 1000
+    max_lines = _env_int("HOPRECON_EXT_MAX_LINES", 30000)
+    try:
+        info = os.stat(clean)
+    except OSError:
+        return clean
+    key = hashlib.sha1(
+        (
+            f"{os.path.abspath(clean)}:{info.st_mtime_ns}:{info.st_size}:"
+            f"{limit}:{','.join(exts)}:{max_lines}"
+        ).encode()
+    ).hexdigest()[:16]
+    cache_dir = os.path.join(tempfile.gettempdir(), "hoprecon-wordlists")
+    out = os.path.join(cache_dir, f"{key}-ext.txt")
+    if os.path.exists(out):
+        return out
+    try:
+        os.makedirs(cache_dir, exist_ok=True)
+        tmp = f"{out}.{os.getpid()}.tmp"
+        written = 0
+        with open(clean, "r", errors="replace") as src, open(tmp, "w", encoding="utf-8") as dst:
+            for i, line in enumerate(src):
+                if i >= limit or written >= max_lines:
+                    break
+                word = line.strip()
+                if not word:
+                    continue
+                dst.write(word + "\n")
+                written += 1
+                # Si la palabra ya trae extensión, no le añadimos más.
+                if "." in word:
+                    continue
+                for ext in exts:
+                    if written >= max_lines:
+                        break
+                    dst.write(f"{word}.{ext}\n")
+                    written += 1
+        os.replace(tmp, out)
+        return out
+    except OSError:
+        return clean
 
 
 def _resolve_dir_tool() -> tuple[str | None, str | None]:
@@ -621,6 +740,32 @@ def _filter_hits(hits: list[dict], wildcard: dict | None) -> list[dict]:
     return out
 
 
+def _web_path_for(base_url: str, path: str) -> str:
+    """Devuelve la ruta absoluta en el sitio para un hit relativo a base_url."""
+    base_path = urlparse(base_url).path or "/"
+    path = (path or "").strip()
+    if not path.startswith("/"):
+        path = "/" + path.lstrip("/")
+    if base_path in ("", "/"):
+        return path
+    prefix = base_path.rstrip("/") + "/"
+    if path == base_path.rstrip("/") or path.startswith(prefix):
+        return path
+    return prefix + path.lstrip("/")
+
+
+def _url_for_path(base_url: str, path: str) -> str:
+    parsed = urlparse(base_url)
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    return origin + _web_path_for(base_url, path)
+
+
+def _absolutize_hits(hits: list[dict], base_url: str) -> list[dict]:
+    for hit in hits:
+        hit["path"] = _web_path_for(base_url, hit.get("path") or "/")
+    return hits
+
+
 def _verify_hits_against_wildcard(
     base_url: str,
     host_header: str | None,
@@ -637,7 +782,7 @@ def _verify_hits_against_wildcard(
     verified = []
     for h in hits:
         status, headers, body, err = _http_get(
-            base_url.rstrip("/") + h["path"],
+            _url_for_path(base_url, h["path"]),
             headers=_host_headers(host_header),
             timeout=8,
             limit=50000,
@@ -690,9 +835,11 @@ def _dir_tool_command(
             tls = " -k"
 
     wl_size = wildcard.get("length") if wildcard else None
+    threads = _threads()
+    delay_opt = _delay_opt(tool)
 
     if tool == "gobuster":
-        cmd = f"gobuster dir -u {q_url} -w {q_wl} -t 40 -q -b 404,429{host_opt}{tls}"
+        cmd = f"gobuster dir -u {q_url} -w {q_wl} -t {threads} -q -b 404,429{host_opt}{tls}{delay_opt}"
         if wl_size is not None:
             cmd += f" --exclude-length {wl_size}"
         if wildcard:
@@ -700,8 +847,8 @@ def _dir_tool_command(
         return cmd, tool
     if tool == "feroxbuster":
         cmd = (
-            f"feroxbuster -u {q_url} -w {q_wl} -q --no-state -t 40 "
-            f"--filter-status 404,429{host_opt}{tls}"
+            f"feroxbuster -u {q_url} -w {q_wl} -q --no-state -t {threads} "
+            f"--filter-status 404,429{host_opt}{tls}{delay_opt}"
         )
         if wl_size is not None:
             cmd += f" --filter-size {wl_size}"
@@ -709,23 +856,23 @@ def _dir_tool_command(
     if tool == "ffuf":
         cmd = (
             f"ffuf -u {fuzz_url} -w {q_wl} "
-            f"-mc 200,204,301,302,307,401,403,405,500 -ac -t 40 -timeout 10"
-            f"{host_opt}{tls}"
+            f"-mc 200,204,301,302,307,401,403,405,500 -ac -t {threads} -timeout 10"
+            f"{host_opt}{tls}{delay_opt}"
         )
         if wl_size is not None:
             cmd += f" -fs {wl_size}"
         return cmd, tool
     if tool == "wfuzz":
-        cmd = f"wfuzz -w {q_wl} -o raw --hc 404,429 -t 40 -u {fuzz_url}{host_opt}{tls}"
+        cmd = f"wfuzz -w {q_wl} -o raw --hc 404,429 -t {threads} -u {fuzz_url}{host_opt}{tls}{delay_opt}"
         if wl_size is not None:
             cmd += f" --hh {wl_size}"
         return cmd, tool
     if tool == "dirb":
-        cmd = f"dirb {q_url} {q_wl} -S -r -N 404{host_opt}{tls}"
+        cmd = f"dirb {q_url} {q_wl} -S -r -N 404{host_opt}{tls}{delay_opt}"
         return cmd, tool
     cmd = (
         f"dirsearch -u {q_url} -w {q_wl} --format=plain -q "
-        f"--exclude-status=404,429 --threads=40{host_opt}{tls}"
+        f"--exclude-status=404,429 --threads={threads}{host_opt}{tls}{delay_opt}"
     )
     return cmd, tool
 
@@ -758,10 +905,12 @@ def _fallback_path_probe(
     s: dict,
     host_header: str | None = None,
     wildcard: dict | None = None,
+    raw_suffix: str = "",
+    wordlist_override: str | None = None,
 ) -> list[dict]:
     """Sondeo HTTP en Python puro por si no hay herramientas de directorios."""
     paths = list(FALLBACK_PATHS)
-    wordlist = _resolve_wordlist()
+    wordlist = wordlist_override or _resolve_wordlist()
     for p in _read_wordlist(wordlist, limit=_env_int("HOPRECON_FALLBACK_PATHS", 2000)):
         if p not in paths:
             paths.append(p)
@@ -769,7 +918,11 @@ def _fallback_path_probe(
     if wildcard is None:
         wildcard = _detect_wildcard(base_url, host_header)
 
+    delay = _delay_seconds()
+
     def probe(path: str):
+        if delay:
+            time.sleep(delay)
         url = base_url.rstrip("/") + "/" + path.lstrip("/")
         status, _headers, body, err = _http_get(
             url, headers=_host_headers(host_header), timeout=8, limit=30000
@@ -786,7 +939,7 @@ def _fallback_path_probe(
                 if wildcard.get("status") == 200 and _body_hash(body) == wildcard.get("hash"):
                     return None
         return {
-            "path": "/" + path.lstrip("/"),
+            "path": _web_path_for(base_url, path),
             "status": status,
             "size": len(body),
             "url": url,
@@ -794,7 +947,7 @@ def _fallback_path_probe(
         }
 
     hits = []
-    with ThreadPoolExecutor(max_workers=30) as pool:
+    with ThreadPoolExecutor(max_workers=_threads()) as pool:
         futures = [pool.submit(probe, p) for p in paths]
         for fut in as_completed(futures):
             item = fut.result()
@@ -804,7 +957,7 @@ def _fallback_path_probe(
     raw = "\n".join(
         f"{h['path']}  [{h['status']}]  {h['size']} bytes" for h in hits
     ) or "(sin rutas encontradas en el sondeo fallback)"
-    st.save_raw(ip, f"paths_fallback_{port}.txt", raw)
+    st.save_raw(ip, f"paths_fallback_{port}{raw_suffix}.txt", raw)
     st.log_command(s, label, f"python3 urllib path probe ({len(paths)} rutas)", 0)
     host = host_header or ip
     for h in hits:
@@ -865,8 +1018,10 @@ def _enum_directories(
     is_https: bool,
     host_header: str | None = None,
     timeout: int | None = None,
+    wordlist_override: str | None = None,
+    raw_suffix: str = "",
 ) -> list[dict]:
-    wordlist = _resolve_wordlist()
+    wordlist = wordlist_override or _resolve_wordlist()
     tool, tool_warning = _resolve_dir_tool()
     if tool_warning:
         st.add_finding(s, label, tool_warning, severity="low")
@@ -887,7 +1042,10 @@ def _enum_directories(
             "se usa sondeo HTTP en Python con lista de rutas comunes",
             severity="low",
         )
-        return _fallback_path_probe(ip, port, base_url, label, s, host_header, wildcard)
+        return _fallback_path_probe(
+            ip, port, base_url, label, s, host_header, wildcard,
+            raw_suffix=raw_suffix, wordlist_override=wordlist_override,
+        )
 
     if not wordlist:
         st.add_finding(
@@ -896,7 +1054,10 @@ def _enum_directories(
             "se usa sondeo HTTP en Python con lista de rutas comunes",
             severity="low",
         )
-        return _fallback_path_probe(ip, port, base_url, label, s, host_header, wildcard)
+        return _fallback_path_probe(
+            ip, port, base_url, label, s, host_header, wildcard,
+            raw_suffix=raw_suffix, wordlist_override=wordlist_override,
+        )
 
     tool_wl = _tool_wordlist(wordlist)
     cmd, parser_key = _dir_tool_command(tool, base_url, tool_wl, is_https, host_header, wildcard)
@@ -907,10 +1068,15 @@ def _enum_directories(
     res = run_command(cmd, timeout=timeout)
     combined = (res.stdout or "") + "\n" + (res.stderr or "")
     raw_filtered = _filter_dir_raw(tool, combined)
-    st.save_raw(ip, f"{tool}_{port}{'_' + host_header if host_header else ''}.txt", raw_filtered)
+    st.save_raw(
+        ip,
+        f"{tool}_{port}{'_' + host_header if host_header else ''}{raw_suffix}.txt",
+        raw_filtered,
+    )
     st.log_command(s, label, cmd, res.returncode)
 
     hits = _filter_hits(_parse_dir_hits(parser_key, combined), wildcard)
+    hits = _absolutize_hits(hits, base_url)
     hits = _verify_hits_against_wildcard(base_url, host_header, hits, wildcard)
 
     if res.returncode != 0 and not hits:
@@ -922,7 +1088,10 @@ def _enum_directories(
             detail=detail,
             severity="low",
         )
-        return _fallback_path_probe(ip, port, base_url, label, s, host_header, wildcard)
+        return _fallback_path_probe(
+            ip, port, base_url, label, s, host_header, wildcard,
+            raw_suffix=raw_suffix, wordlist_override=wordlist_override,
+        )
 
     host = host_header or ip
     for h in hits:
@@ -943,6 +1112,106 @@ def _enum_directories(
             f"{tool} {base_url}{extra}: sin rutas encontradas",
         )
     return hits
+
+
+# ---------------------------------------------------------------------------
+# Fuzzing recursivo de directorios interesantes
+# ---------------------------------------------------------------------------
+
+def _interesting_dirs(hits: list[dict]) -> list[str]:
+    dirs: list[str] = []
+    for hit in hits:
+        if hit.get("status") not in RECURSE_STATUSES:
+            continue
+        path = (hit.get("path") or "").strip()
+        if not path.startswith("/") or path == "/":
+            continue
+        base = path.rstrip("/")
+        last = base.rsplit("/", 1)[-1].lower()
+        if not last or last in RECURSE_SKIP_DIRS:
+            continue
+        # Los ficheros (con extensión) no se fuzzean como directorios.
+        if "." in last:
+            continue
+        full = base + "/"
+        if full not in dirs:
+            dirs.append(full)
+    return dirs
+
+
+def _recurse_directories(
+    ip: str,
+    port: int,
+    base_url: str,
+    label: str,
+    s: dict,
+    is_https: bool,
+    host_header: str | None,
+    hits: list[dict],
+    depth: int = 0,
+    seen: set[str] | None = None,
+) -> None:
+    if _env_int("HOPRECON_RECURSE", 1) <= 0:
+        return
+    max_depth = _env_int("HOPRECON_RECURSE_DEPTH", 1)
+    if depth >= max_depth:
+        return
+    seen = seen or set()
+    max_dirs = _env_int("HOPRECON_RECURSE_MAX", 4)
+    dirs: list[tuple[str, str]] = []
+    for path in _interesting_dirs(hits):
+        target = base_url.rstrip("/") + path
+        if target in seen:
+            continue
+        dirs.append((path, target))
+        if len(dirs) >= max_dirs:
+            break
+    if not dirs:
+        return
+
+    recurse_wl = os.environ.get("HOPRECON_RECURSE_WORDLIST", "").strip()
+    if recurse_wl:
+        recurse_wl = os.path.expanduser(recurse_wl)
+        if not os.path.isfile(recurse_wl):
+            st.add_finding(
+                s, label,
+                f"Wordlist recursiva no encontrada: {recurse_wl}; se usa la principal recortada",
+                severity="low",
+            )
+            recurse_wl = ""
+    if not recurse_wl:
+        main_wl = _resolve_wordlist()
+        if not main_wl:
+            return
+        recurse_wl = _extension_wordlist(
+            main_wl,
+            _env_int("HOPRECON_RECURSE_LIMIT", 1000),
+            _extensions(),
+        )
+
+    st.add_finding(
+        s, label,
+        f"Fuzzing recursivo en {len(dirs)} directorio(s): "
+        + ", ".join(path for path, _target in dirs),
+        detail="Se usa una wordlist reducida para no multiplicar peticiones.",
+    )
+    for path, target in dirs:
+        seen.add(target)
+        suffix = "_" + re.sub(r"[^A-Za-z0-9]+", "_", path).strip("_")
+        print(f"[enum] recursivo {target}...")
+        sub_hits = _enum_directories(
+            ip, port, target, label, s,
+            is_https=is_https,
+            host_header=host_header,
+            timeout=_env_int("HOPRECON_RECURSE_TIMEOUT", 240),
+            wordlist_override=recurse_wl,
+            raw_suffix=suffix,
+        )
+        if depth + 1 < max_depth and sub_hits:
+            _recurse_directories(
+                ip, port, target, label, s, is_https, host_header,
+                sub_hits, depth=depth + 1, seen=seen,
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -1066,7 +1335,7 @@ def _enum_vhosts(
         return {"host": name, **sig}
 
     found: list[dict] = []
-    workers = min(40, max(8, len(cleaned)))
+    workers = min(_threads(), max(8, len(cleaned)))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = [pool.submit(probe, name) for name in cleaned]
         for fut in as_completed(futures):
@@ -1160,7 +1429,7 @@ def _dns_subdomains(domains: list[str], ip: str, s: dict, label: str) -> list[st
                 return fqdn, None
 
         targets = [f"{name}.{domain}" for domain in domains[:3] for name in names]
-        with ThreadPoolExecutor(max_workers=40) as pool:
+        with ThreadPoolExecutor(max_workers=_threads()) as pool:
             futures = [pool.submit(resolve, fqdn) for fqdn in targets]
             for fut in as_completed(futures):
                 fqdn, res_ip = fut.result()
@@ -1243,9 +1512,13 @@ def _fuzz_vhosts(
         if entry and entry.get("status") in (400, 414, 431):
             continue
         print(f"[enum] fuzzing vhost {host}...")
-        _enum_directories(
+        vhost_hits = _enum_directories(
             ip, port, base_url, f"{label}:vhost={host}", s, is_https,
             host_header=host, timeout=timeout,
+        )
+        _recurse_directories(
+            ip, port, base_url, f"{label}:vhost={host}", s, is_https,
+            host_header=host, hits=vhost_hits,
         )
         done += 1
 
@@ -1360,7 +1633,36 @@ def enum_http(ip: str, port: int, s: dict, https: bool = False) -> None:
         _note_missing(s, label, "nikto", "el escaneo de vulnerabilidades web básicas")
 
     # 4) Directorios/ficheros del sitio principal (con Host correcto).
-    _enum_directories(ip, port, base_url, label, s, is_https=https, host_header=primary_host)
+    main_hits = _enum_directories(
+        ip, port, base_url, label, s, is_https=https, host_header=primary_host
+    )
+
+    # 4b) Pasada de extensiones sobre el sitio principal: la wordlist normal
+    # suele tener nombres sin extensión ("panel", "index") y el servidor
+    # responde 404 a /panel/index; con /panel/index.php sí aparece. Se hace
+    # con una lista corta para no multiplicar el escaneo principal.
+    main_wl = _resolve_wordlist()
+    if _env_int("HOPRECON_EXT_PASS", 1) > 0 and _extensions() and main_wl:
+        ext_wl = _extension_wordlist(
+            main_wl,
+            _env_int("HOPRECON_EXT_LIMIT", 1500),
+            _extensions(),
+        )
+        if ext_wl and ext_wl != main_wl:
+            print("[enum] pasada de extensiones en el sitio principal...")
+            ext_hits = _enum_directories(
+                ip, port, base_url, label, s, is_https=https,
+                host_header=primary_host,
+                timeout=_env_int("HOPRECON_EXT_TIMEOUT", 300),
+                wordlist_override=ext_wl,
+                raw_suffix="_ext",
+            )
+            main_hits.extend(ext_hits)
+
+    _recurse_directories(
+        ip, port, base_url, label, s, is_https=https,
+        host_header=primary_host, hits=main_hits,
+    )
 
     # 5) Vhosts/subdominios por Host header.
     found_vhosts = _enum_vhosts(
@@ -2445,7 +2747,16 @@ if __name__ == "__main__":
         "--users-file", "--userlist", dest="users_file", default=None,
         help="fichero con usuarios conocidos (uno por línea) para AD/AS-REP; equivale a HOPRECON_AD_USERS_FILE",
     )
+    parser.add_argument(
+        "--mask", "--enmask", "--anonymize", dest="mask", action="store_true",
+        help="relanza bajo proxychains para enmascarar la IP (requiere proxychains configurado)",
+    )
     args = parser.parse_args()
+    if args.mask:
+        os.environ["HOPRECON_PROXY"] = "1"
+    proxy.maybe_reexec(__file__, sys.argv[1:])
+    if proxy.active():
+        print(f"[proxy] modo máscara activo: {proxy.describe()}")
     if args.domain:
         os.environ["HOPRECON_DOMAIN"] = args.domain.strip().strip(".")
     users_file = None

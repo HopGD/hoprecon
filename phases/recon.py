@@ -33,7 +33,7 @@ import os
 import re
 
 
-from lib import state as st
+from lib import proxy, state as st
 from lib.exec_cmd import quote as quote, run_command
 
 PORT_RE = re.compile(r"^(\d+)/(tcp|udp)\s+open\s+(\S+)(?:\s+(.*))?$", re.MULTILINE)
@@ -251,6 +251,32 @@ def parse_nmap_details(output: str, found_ports: list[dict] | None = None) -> tu
     return os_info, ad_seed
 
 
+def _proxy_scan_type() -> str:
+    """nmap debe usar TCP connect cuando va por proxychains (no hay raw SYN)."""
+    return " -sT -n" if proxy.active() else ""
+
+
+def _proxy_fast_ports() -> str:
+    """Puertos del fast scan. En modo máscara, top-1000 por defecto.
+
+    HOPRECON_PROXY_NMAP_PORTS admite:
+      - vacío/top/default -> --top-ports 1000
+      - all               -> -p- (todos; puede ser muy lento vía proxy)
+      - un número         -> --top-ports N
+      - rango/lista       -> -p<rango> (ej. 1-1000,22,80,443)
+    """
+    if not proxy.active():
+        return "-p-"
+    raw = os.environ.get("HOPRECON_PROXY_NMAP_PORTS", "").strip().lower()
+    if raw in ("", "top", "default"):
+        return "--top-ports 1000"
+    if raw == "all":
+        return "-p-"
+    if raw.isdigit():
+        return f"--top-ports {raw}"
+    return f"-p{raw}"
+
+
 def _merge_ad_seed(state: dict, seed: dict) -> None:
     ad = state.setdefault("ad", {})
     for key, value in seed.items():
@@ -266,9 +292,18 @@ def _merge_ad_seed(state: dict, seed: dict) -> None:
 
 def fast_scan(ip: str) -> list[int]:
     """nmap rápido a todos los puertos TCP, solo para saber cuáles están abiertos."""
-    cmd = f"nmap -Pn -T4 --min-rate 1000 -p- {quote(ip)}"
+    scan_type = _proxy_scan_type()
+    ports_arg = _proxy_fast_ports()
+    cmd = f"nmap -Pn -T4{scan_type} --min-rate 1000 {ports_arg} {quote(ip)}"
     res = run_command(cmd, timeout=600)
     s = st.load(ip)
+    if proxy.active():
+        st.add_finding(
+            s, "recon_fast",
+            f"Modo máscara/proxychains activo: nmap usa TCP connect (-sT) y {ports_arg}",
+            detail="El escaneo va por la cadena de proxychains; puede ser más lento que un escaneo directo.",
+            severity="info",
+        )
     st.log_command(s, "recon_fast", cmd, res.returncode)
     st.save_raw(ip, "nmap_fast.txt", res.stdout + res.stderr)
 
@@ -292,7 +327,7 @@ def full_scan(ip: str, ports: list[int]) -> dict:
         return s
 
     port_list = ",".join(str(p) for p in ports)
-    cmd = f"nmap -Pn -T4 -sC -sV -p{port_list} {quote(ip)}"
+    cmd = f"nmap -Pn -T4{_proxy_scan_type()} -sC -sV -p{port_list} {quote(ip)}"
     res = run_command(cmd, timeout=600)
     st.log_command(s, "recon_full", cmd, res.returncode)
     st.save_raw(ip, "nmap_full.txt", res.stdout + res.stderr)
@@ -312,13 +347,20 @@ def full_scan(ip: str, ports: list[int]) -> dict:
     # Detección activa de OS opcional: solo si el usuario la pide y -sV/-sC
     # no ha dado nada. Por defecto no se añade tiempo al escaneo.
     if not os_info.get("name") and os.environ.get("HOPRECON_OS_DETECT", "0").strip() == "1":
-        os_cmd = f"nmap -Pn -T4 -O --osscan-limit -p{port_list} {quote(ip)}"
-        os_res = run_command(os_cmd, timeout=180)
-        st.save_raw(ip, "nmap_os.txt", os_res.stdout + os_res.stderr)
-        st.log_command(s, "recon_full", os_cmd, os_res.returncode)
-        extra_os, _ = parse_nmap_details(os_res.stdout, found)
-        if extra_os.get("name"):
-            os_info = extra_os
+        if proxy.active():
+            st.add_finding(
+                s, "recon_full",
+                "Detección activa de OS omitida en modo máscara: nmap -O no funciona a través de proxychains",
+                severity="low",
+            )
+        else:
+            os_cmd = f"nmap -Pn -T4 -O --osscan-limit -p{port_list} {quote(ip)}"
+            os_res = run_command(os_cmd, timeout=180)
+            st.save_raw(ip, "nmap_os.txt", os_res.stdout + os_res.stderr)
+            st.log_command(s, "recon_full", os_cmd, os_res.returncode)
+            extra_os, _ = parse_nmap_details(os_res.stdout, found)
+            if extra_os.get("name"):
+                os_info = extra_os
 
     s["ports"] = found
     s["os"] = os_info
@@ -392,5 +434,14 @@ def run(ip: str) -> dict:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("ip", help="IP objetivo")
+    parser.add_argument(
+        "--mask", "--enmask", "--anonymize", dest="mask", action="store_true",
+        help="relanza bajo proxychains para enmascarar la IP (requiere proxychains configurado)",
+    )
     args = parser.parse_args()
+    if args.mask:
+        os.environ["HOPRECON_PROXY"] = "1"
+    proxy.maybe_reexec(__file__, sys.argv[1:])
+    if proxy.active():
+        print(f"[proxy] modo máscara activo: {proxy.describe()}")
     run(args.ip)

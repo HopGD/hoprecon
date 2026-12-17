@@ -10,6 +10,7 @@ Uso:
 
 from __future__ import annotations
 
+import os
 import sys
 
 # Al ejecutar `phases/<script>.py` directamente, Python pone `phases/` en
@@ -27,6 +28,129 @@ from pathlib import Path
 
 
 from lib import state as st
+
+
+_STATIC_DIRS = {
+    "css", "js", "images", "img", "static", "assets", "fonts", "media",
+    "icons", "styles", "scripts",
+}
+
+
+def _web_analysis_lines(s: dict) -> list[str]:
+    """Análisis determinista del web, útil aunque el LLM responda corto."""
+    paths = s.get("web_paths", []) or []
+    vhosts = s.get("vhosts", []) or []
+    ip = s.get("ip", "<IP>")
+    lines: list[str] = []
+
+    if not paths:
+        lines.append(
+            "_No hay rutas web registradas. Si el puerto HTTP/HTTPS está abierto, "
+            "revisa `raw/http_home_*.txt` y relanza `enum_http`._"
+        )
+        return lines
+
+    by_port: dict = {}
+    for p in paths:
+        by_port.setdefault(p.get("port"), []).append(p)
+
+    exts = os.environ.get(
+        "HOPRECON_EXTENSIONS", "php,html,htm,txt,json,bak,old,zip"
+    ).strip()
+    wordlist = os.environ.get("HOPRECON_WORDLIST", "").strip() or (
+        "/usr/share/wordlists/dirbuster/directory-list-2.3-medium.txt"
+    )
+
+    commands: list[str] = []
+    for port, items in sorted(by_port.items(), key=lambda kv: str(kv[0])):
+        scheme = "https" if port in (443, 8443) else "http"
+        statuses: dict = {}
+        dirs: list[str] = []
+        files: list[str] = []
+        protected: list[str] = []
+        for p in items:
+            status = p.get("status")
+            statuses[status] = statuses.get(status, 0) + 1
+            path = str(p.get("path") or "")
+            last = path.rstrip("/").rsplit("/", 1)[-1]
+            if (
+                status in (301, 302, 307, 308)
+                and last
+                and "." not in last
+                and last.lower() not in _STATIC_DIRS
+            ):
+                candidate = path.rstrip("/") + "/"
+                if candidate not in dirs:
+                    dirs.append(candidate)
+            elif status in (200, 204) and "." in last:
+                files.append(f"{path} [{status}]")
+            elif status in (401, 403):
+                protected.append(f"{path} [{status}]")
+
+        status_txt = ", ".join(
+            f"{k}: {v}" for k, v in sorted(statuses.items(), key=lambda x: str(x[0]))
+        )
+        lines.append(f"- **Puerto {port}:** {len(items)} rutas ({status_txt})")
+
+        if dirs:
+            lines.append(
+                "  - Directorios candidatos a recursión: "
+                + ", ".join(f"`{d}`" for d in dirs[:20])
+            )
+            for d in dirs[:5]:
+                entry = next(
+                    (
+                        p for p in items
+                        if str(p.get("path") or "").rstrip("/") + "/" == d
+                    ),
+                    None,
+                )
+                host = (entry or {}).get("host") or ip
+                cmd = (
+                    f"gobuster dir -u {scheme}://{ip}:{port}{d} "
+                    f"-w {wordlist} -x {exts} -t 30"
+                )
+                if host and host != ip:
+                    cmd += f" -H 'Host: {host}'"
+                commands.append(cmd)
+
+        if files:
+            lines.append(
+                "  - Ficheros con respuesta 200: "
+                + ", ".join(f"`{f}`" for f in files[:20])
+            )
+            lines.append(
+                "    - Revisa su contenido, parámetros y backups con el mismo "
+                "nombre (`~`, `.bak`, `.old`, `.zip`)."
+            )
+
+        if protected:
+            lines.append(
+                "  - Rutas protegidas/denegadas: "
+                + ", ".join(f"`{p}`" for p in protected[:20])
+            )
+            lines.append(
+                "    - Prueba métodos (OPTIONS/POST), extensiones, rutas hijas, "
+                "credenciales por defecto y bypass de 403."
+            )
+
+    if commands:
+        lines.append("")
+        lines.append("**Comandos de recursión sugeridos:**")
+        lines.append("```bash")
+        lines.extend(commands[:10])
+        lines.append("```")
+
+    if not vhosts:
+        lines.append(
+            "- **Vhosts:** no se detectaron. Si el objetivo usa un dominio, "
+            "prueba `--domain <dominio>` con otra wordlist "
+            "(`HOPRECON_VHOST_WORDLIST`) o revisa el `Host` que espera la app."
+        )
+    else:
+        hosts = ", ".join(str(v.get("host")) for v in vhosts[:20])
+        lines.append(f"- **Vhosts detectados:** {hosts}.")
+    return lines
 
 
 def build(ip: str) -> Path:
@@ -165,6 +289,10 @@ def build(ip: str) -> Path:
         lines.append("_Sin rutas web registradas todavía._")
     lines.append("")
 
+    lines.append("## Análisis web y siguiente fuzzing")
+    lines.extend(_web_analysis_lines(s))
+    lines.append("")
+
     lines.append("## Hallazgos")
     if s["findings"]:
         for f in s["findings"]:
@@ -190,10 +318,34 @@ def build(ip: str) -> Path:
 
     lines.append("## Decisiones del analista (LLM local)")
     if s.get("analyst_log"):
-        for entry in s["analyst_log"]:
-            p = entry["parsed"]
-            lines.append(f"- **Siguiente fase sugerida:** `{p['siguiente_fase']}` — {p['detalle']}")
-            lines.append(f"  > {p['razonamiento']}")
+        for idx, entry in enumerate(s["analyst_log"], start=1):
+            p = entry.get("parsed", {}) or {}
+            lines.append(f"### Análisis {idx}")
+            lines.append(f"- **Siguiente fase sugerida:** `{p.get('siguiente_fase', 'manual_review')}` — {p.get('detalle', '')}")
+            analisis = p.get("analisis") or p.get("razonamiento")
+            if analisis:
+                lines.append("")
+                lines.append(analisis)
+            for title, key in (
+                ("Hallazgos clave", "hallazgos_clave"),
+                ("Web y fuzzing", "web_fuzzing"),
+                ("Riesgos o bloqueos", "riesgos"),
+            ):
+                items = p.get(key) or []
+                if items:
+                    lines.append("")
+                    lines.append(f"**{title}:**")
+                    for item in items:
+                        lines.append(f"- {item}")
+            comandos = p.get("comandos_sugeridos") or []
+            if comandos:
+                lines.append("")
+                lines.append("**Comandos sugeridos:**")
+                lines.append("```bash")
+                for cmd in comandos:
+                    lines.append(cmd)
+                lines.append("```")
+            lines.append("")
     else:
         lines.append("_El analista no se ha invocado en esta máquina._")
     lines.append("")

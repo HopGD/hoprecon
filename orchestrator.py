@@ -22,6 +22,10 @@ Puedes cambiar la raíz de salida con HOPRECON_TARGETS_DIR=/ruta/a/targets.
 Si conoces usuarios de Active Directory, pásalos con --users-file (o
 HOPRECON_AD_USERS_FILE): se usarán en AS-REP roasting para todos los objetivos.
 
+Con --mask (alias --enmask/--anonymize) HopRecon se relanza bajo proxychains
+para que el tráfico de red salga por tu cadena de proxies. Requiere proxychains
+instalado y configurado; nmap se fuerza a TCP connect (-sT).
+
 Flujo por cada objetivo:
   1. recon.py           -> nmap fast + full (incluye OS de -sV/-sC y datos SMB/LDAP)
   2. enum.py             -> enumeración determinista por servicio (reglas fijas,
@@ -57,7 +61,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from phases import recon, enum as enum_phase, exploit_assist, report
 import analyst as analyst_mod
-from lib import state as st
+from lib import proxy, state as st
 
 
 MAX_AUTO_ITERATIONS = 6
@@ -258,6 +262,10 @@ def main() -> None:
         "--users-file", "--userlist", dest="users_file", default=None,
         help="fichero con usuarios conocidos (uno por línea) para AD/AS-REP; se aplica a todos los objetivos",
     )
+    parser.add_argument(
+        "--mask", "--enmask", "--anonymize", dest="mask", action="store_true",
+        help="relanza bajo proxychains para enmascarar la IP (requiere proxychains configurado); nmap usará -sT",
+    )
     args = parser.parse_args()
 
     if not args.targets and not args.targets_file:
@@ -265,6 +273,12 @@ def main() -> None:
 
     if args.domain:
         os.environ["HOPRECON_DOMAIN"] = args.domain.strip().strip(".")
+
+    if args.mask:
+        os.environ["HOPRECON_PROXY"] = "1"
+    proxy.maybe_reexec(__file__, sys.argv[1:])
+    if proxy.active():
+        print(f"[proxy] modo máscara activo: {proxy.describe()}")
 
     users_file = None
     if args.users_file:

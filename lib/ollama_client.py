@@ -33,9 +33,12 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import urllib.error
 import urllib.request
+
+DIRECT_ENV = "HOPRECON_OLLAMA_DIRECT"
 
 DEFAULT_MODEL = os.environ.get(
     "HOPRECON_OLLAMA_MODEL",
@@ -81,6 +84,17 @@ def _timeout(timeout: int | float | None = None) -> float:
         return float(os.environ.get("HOPRECON_OLLAMA_TIMEOUT", DEFAULT_TIMEOUT))
     except ValueError:
         return float(DEFAULT_TIMEOUT)
+
+
+def _proxy_active() -> bool:
+    """True si el proceso actual va bajo proxychains (salvo en el subproceso directo)."""
+    if os.environ.get(DIRECT_ENV, "").strip() == "1":
+        return False
+    try:
+        from lib import proxy
+    except Exception:
+        return False
+    return proxy.active()
 
 
 def _error(url: str, detail: object) -> str:
@@ -141,6 +155,55 @@ def _progress(message: str, newline: bool = False) -> None:
 
 
 def ask(prompt: str, model: str | None = None, timeout: int | float | None = None) -> str:
+    # Bajo proxychains, la librería intercepta también localhost (según la
+    # versión, `localnet` puede no bastar). Ollama se consulta en un
+    # subproceso sin LD_PRELOAD para que el analista siga funcionando.
+    if _proxy_active():
+        return _ask_direct(prompt, model, timeout)
+    return _ask_impl(prompt, model, timeout)
+
+
+def _ask_direct(prompt: str, model: str | None, timeout: int | float | None) -> str:
+    payload = json.dumps(
+        {"prompt": prompt, "model": model, "timeout": timeout},
+        ensure_ascii=False,
+    )
+    env = os.environ.copy()
+    env.pop("LD_PRELOAD", None)
+    env.pop("HOPRECON_PROXY_ACTIVE", None)
+    env[DIRECT_ENV] = "1"
+    try:
+        proc = subprocess.run(
+            [sys.executable, os.path.abspath(__file__)],
+            input=payload,
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=_timeout(timeout) + 60,
+        )
+    except Exception as e:  # noqa: BLE001
+        return _error(ollama_url(), f"subproceso directo: {e}")
+    if proc.returncode != 0:
+        return _error(
+            ollama_url(),
+            f"subproceso directo rc={proc.returncode}: {proc.stderr.strip()[:500]}",
+        )
+    try:
+        data = json.loads(proc.stdout)
+    except ValueError:
+        return _error(
+            ollama_url(),
+            f"respuesta inválida del subproceso: {proc.stdout.strip()[:300]}",
+        )
+    if data.get("ok"):
+        return data.get("response", "")
+    detail = data.get("error") or data.get("response") or "error desconocido"
+    if str(detail).startswith("[ollama_client]"):
+        return str(detail)
+    return _error(ollama_url(), detail)
+
+
+def _ask_impl(prompt: str, model: str | None = None, timeout: int | float | None = None) -> str:
     url = ollama_url()
     model = model or DEFAULT_MODEL
     timeout = _timeout(timeout)
@@ -227,3 +290,18 @@ def ask(prompt: str, model: str | None = None, timeout: int | float | None = Non
     if not text:
         return _error(url, "respuesta vacía del modelo")
     return text
+
+
+def _cli() -> None:
+    """Subproceso directo: lee una petición JSON y devuelve la respuesta JSON."""
+    try:
+        req = json.loads(sys.stdin.read() or "{}")
+    except ValueError:
+        req = {}
+    response = ask(req.get("prompt", ""), req.get("model"), req.get("timeout"))
+    ok = not response.startswith("[ollama_client]")
+    print(json.dumps({"ok": ok, "response": response}, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    _cli()

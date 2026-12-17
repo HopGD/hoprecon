@@ -51,7 +51,13 @@ Pipeline fijo de `orchestrator.py`:
         HTTP en Python con una lista de rutas comunes. Se prueban tanto el
         sitio principal como los vhosts encontrados, enviando el `Host`
         correcto pero conectando siempre a la IP.
-     5. Descubrimiento de vhosts/subdominios mediante cabecera `Host` contra la
+     5. Pasada de extensiones sobre el sitio principal (`index` -> `index.php`,
+        `backup` -> `backup.zip`, etc.) y fuzzing recursivo de los directorios
+        interesantes encontrados (`/panel`, `/uploads`, APIs, etc.) con una
+        wordlist reducida ampliada con extensiones. Así no se queda solo en
+        nombres sin extensión ni en la raíz. Se controla con `HOPRECON_EXT*` y
+        `HOPRECON_RECURSE*`.
+     6. Descubrimiento de vhosts/subdominios mediante cabecera `Host` contra la
         IP, usando una wordlist de DNS de SecLists si existe y comparando
         contra la respuesta base **y contra vhosts aleatorios** (para no marcar
         el vhost por defecto como hallazgo). Después prueba resolución DNS de
@@ -89,6 +95,9 @@ Pipeline fijo de `orchestrator.py`:
 5. **Informe** (`phases/report.py`)
    - Genera `targets/<ip>/report.md` con puertos, hallazgos, candidatos,
      decisiones del analista e histórico de comandos.
+   - Incluye un **análisis web determinista** (directorios a recursar, ficheros
+     con 200, rutas 401/403, comandos de fuzzing sugeridos y estado de los
+     vhosts) que se genera aunque el LLM responda corto o no esté disponible.
 
 Modo `--auto`: tras el recon inicial, encadena lo que recomiende el analista
 (recon/enum/exploit_search) hasta `report`/`manual_review` o hasta agotar
@@ -254,6 +263,10 @@ hoprecon 10.10.11.x --users-file usuarios.txt
 
 # Forzar solo la enumeración AD con tu lista de usuarios
 python3 phases/enum.py 10.10.11.x --service ad --users-file usuarios.txt --force
+
+# Enmascarar el tráfico con proxychains (requiere configurarlo antes)
+hoprecon 10.10.11.x --mask
+# alias: --enmask, --anonymize
 ```
 
 **Dónde se guardan los resultados:** en `./targets/<objetivo>/` del
@@ -281,6 +294,7 @@ hoprecon <ip|host> [<ip|host> ...] [opciones]
 | `--no-llm` | No llama a Ollama; hace recon/enum/exploit_search/report y para. |
 | `--domain DOMINIO` | Dominio base para probar vhosts/subdominios (ej. `target.htb`). Equivale a `HOPRECON_DOMAIN`. |
 | `--users-file FICHERO` / `--userlist FICHERO` | Fichero con usuarios conocidos (uno por línea) para AD/AS-REP. Se aplica a todos los objetivos. Equivale a `HOPRECON_AD_USERS_FILE`. |
+| `--mask` / `--enmask` / `--anonymize` | Relanza HopRecon bajo proxychains para enmascarar tu IP. Requiere proxychains instalado y una cadena configurada. Fuerza `nmap -sT`. |
 | `-h`, `--help` | Muestra la ayuda. |
 
 #### `phases/recon.py`
@@ -292,12 +306,13 @@ python3 phases/recon.py <ip>
 | Parámetro | Descripción |
 |---|---|
 | `ip` | IP objetivo. Obligatorio. |
+| `--mask` / `--enmask` / `--anonymize` | Relanza bajo proxychains para enmascarar la IP. |
 | `-h`, `--help` | Muestra la ayuda. |
 
 #### `phases/enum.py`
 
 ```bash
-python3 phases/enum.py <ip> [--service SERVICIO] [--port PUERTO] [--force] [--domain DOMINIO] [--users-file FICHERO]
+python3 phases/enum.py <ip> [--service SERVICIO] [--port PUERTO] [--force] [--domain DOMINIO] [--users-file FICHERO] [--mask]
 ```
 
 | Parámetro | Descripción |
@@ -308,6 +323,7 @@ python3 phases/enum.py <ip> [--service SERVICIO] [--port PUERTO] [--force] [--do
 | `--force` | Repite la enumeración aunque ya estuviera marcada como hecha. |
 | `--domain DOMINIO` | Dominio base para vhosts/subdominios. |
 | `--users-file FICHERO` / `--userlist FICHERO` | Fichero con usuarios conocidos (uno por línea) para AD/AS-REP. Equivale a `HOPRECON_AD_USERS_FILE`. |
+| `--mask` / `--enmask` / `--anonymize` | Relanza bajo proxychains para enmascarar la IP. |
 | `-h`, `--help` | Muestra la ayuda. |
 
 #### `phases/exploit_assist.py`
@@ -373,6 +389,24 @@ python3 phases/report.py <ip>
 | `HOPRECON_DNS` | `1` | `0` desactiva el brute force DNS de subdominios. |
 | `HOPRECON_FALLBACK_PATHS` | `2000` | Rutas a probar en el sondeo Python si no hay herramienta. |
 | `HOPRECON_RAW_MAX_LINES` | `4000` | Líneas máximas que se guardan en `raw/` para herramientas de directorios. |
+| `HOPRECON_RECURSE` | `1` | `0` desactiva el fuzzing recursivo de directorios encontrados. |
+| `HOPRECON_RECURSE_DEPTH` | `1` | Profundidad máxima del fuzzing recursivo. |
+| `HOPRECON_RECURSE_MAX` | `4` | Máximo de directorios a fuzzear por nivel. |
+| `HOPRECON_RECURSE_LIMIT` | `1000` | Líneas de la wordlist principal que se usan en recursión. |
+| `HOPRECON_RECURSE_WORDLIST` | — | Wordlist propia para recursión (si no, se recorta la principal). |
+| `HOPRECON_RECURSE_TIMEOUT` | `240` | Timeout (s) de cada fuzzing recursivo. |
+| `HOPRECON_EXTENSIONS` | `php,html,htm,txt,json,bak,old,zip` | Extensiones que se añaden a cada palabra en la recursión y en la pasada de extensiones. Vacío las desactiva. |
+| `HOPRECON_EXT_PASS` | `1` | `0` desactiva la pasada de extensiones sobre el sitio principal. |
+| `HOPRECON_EXT_LIMIT` | `1500` | Palabras de la wordlist principal que se usan en la pasada de extensiones. |
+| `HOPRECON_EXT_TIMEOUT` | `300` | Timeout (s) de la pasada de extensiones principal. |
+| `HOPRECON_EXT_MAX_LINES` | `30000` | Líneas máximas de la wordlist ampliada con extensiones. |
+| `HOPRECON_PROXY` | `0` | `1` activa el modo máscara (equivale a `--mask`). |
+| `HOPRECON_MASK` | `0` | Alias de `HOPRECON_PROXY`. |
+| `HOPRECON_PROXYCHAINS_CONFIG` | — | Configuración de proxychains4 (`-f`). En proxychains3 usa `~/.proxychains/proxychains.conf` o `/etc/proxychains.conf`. |
+| `HOPRECON_PROXY_NMAP_PORTS` | `--top-ports 1000` en modo máscara | Puertos del fast scan con proxy: `all`, un número (top N) o un rango/lista (`1-1000,22,80`). |
+| `HOPRECON_THREADS` | `40` (normal), `10` (modo máscara) | Hilos de las herramientas de directorios/vhosts/DNS. |
+| `HOPRECON_PROXY_THREADS` | `10` | Hilos por defecto en modo máscara si no defines `HOPRECON_THREADS`. |
+| `HOPRECON_DELAY` | `0` | Delay entre peticiones: segundos (`0.5`) o milisegundos (`500ms`). Se traduce al flag de cada herramienta. |
 | `HOPRECON_OS_DETECT` | `0` | `1` fuerza `nmap -O --osscan-limit` solo si `-sV`/`-sC` no identificaron el OS (añade tiempo). |
 | `HOPRECON_AD_USERS_FILE` | — | Fichero con usuarios conocidos (uno por línea) para AD/AS-REP; tiene prioridad y equivale a `--users-file`. |
 | `HOPRECON_AD_USER_WORDLIST` | Autodetección (SecLists/nmap) | Wordlist de usuarios para AS-REP roasting (`GetNPUsers.py`) si no se pasa `--users-file`/`HOPRECON_AD_USERS_FILE`. |
@@ -387,6 +421,52 @@ python3 phases/report.py <ip>
 
 Orden de preferencia de herramientas de directorios:
 `gobuster` → `feroxbuster` → `ffuf` → `wfuzz` → `dirb` → `dirsearch`.
+
+### Modo máscara (proxychains)
+
+Para bug bounties o entornos donde no quieres que tu IP pública haga todas
+las peticiones, usa `--mask` (alias `--enmask`/`--anonymize`):
+
+```bash
+# Opción 1: configuración por defecto de proxychains
+hoprecon 10.10.11.x --mask
+
+# Opción 2: configuración propia (proxychains4)
+export HOPRECON_PROXYCHAINS_CONFIG="$HOME/.proxychains/hoprecon.conf"
+hoprecon 10.10.11.x --mask
+
+# También por entorno
+HOPRECON_PROXY=1 hoprecon 10.10.11.x
+```
+
+HopRecon se relanza una sola vez bajo `proxychains4`/`proxychains`, de modo
+que también pasan por el proxy las peticiones HTTP que hace Python (no solo
+`nmap`, `wfuzz`, `gobuster`, etc.). Requisitos y límites:
+
+- Ten proxychains instalado y una cadena de proxies funcional. HopRecon no
+  incluye proxies.
+- En `proxychains4` puedes indicar el fichero con
+  `HOPRECON_PROXYCHAINS_CONFIG`. En `proxychains3` (el wrapper clásico de
+  Kali) se usa `~/.proxychains/proxychains.conf` o `/etc/proxychains.conf`;
+  si indicas `HOPRECON_PROXYCHAINS_CONFIG`, HopRecon crea un `HOME` temporal
+  con esa configuración para que proxychains3 la use.
+- Activa `proxy_dns` en la configuración si quieres que las resoluciones DNS
+  también pasen por el proxy (si no, pueden salir por tu resolver habitual).
+- Ollama se consulta en un subproceso sin `LD_PRELOAD`, así que el analista
+  sigue funcionando aunque proxychains no respete `localnet` (pasa en algunas
+  versiones de proxychains3). Aun así, añade `localnet 127.0.0.0/255.0.0.0` y
+  `localnet ::1/128` a la config para el resto de servicios locales.
+- `nmap` se fuerza a `-sT` (TCP connect) y `-n`; no funciona el SYN raw ni
+  `nmap -O` a través de proxychains. Por defecto el fast scan usa
+  `--top-ports 1000`; cambia `HOPRECON_PROXY_NMAP_PORTS=all` para `-p-` o
+  indica un rango.
+- En modo máscara se bajan los hilos a 10 (`HOPRECON_PROXY_THREADS`) y puedes
+  añadir `HOPRECON_DELAY=0.5` (o `500ms`) para espaciar peticiones y reducir
+  el riesgo de bloqueo/WAF. También puedes fijar `HOPRECON_THREADS`.
+- SMB/RPC/LDAP/Kerberos pueden no funcionar a través de un SOCKS genérico;
+  si fallan, revisa `raw/` y usa el modo directo para esa parte.
+- Si pides `--mask` y no hay proxychains, HopRecon aborta en vez de escanear
+  directamente para no filtrar tu IP.
 
 ### Ollama desde dentro de un contenedor
 
@@ -503,7 +583,12 @@ Fixed `orchestrator.py` pipeline:
         Python HTTP probe using common paths. Both the main site and discovered
         vhosts are tested, sending the right `Host` header while always
         connecting to the IP.
-     5. Vhost/subdomain discovery through the `Host` header against the IP,
+     5. Main-site extension pass (`index` -> `index.php`, `backup` ->
+        `backup.zip`, etc.) and recursive fuzzing of interesting directories
+        found (`/panel`, `/uploads`, APIs, etc.) with a reduced wordlist
+        augmented with extensions. This avoids stopping at extensionless names
+        or the web root. Controlled by `HOPRECON_EXT*` and `HOPRECON_RECURSE*`.
+     6. Vhost/subdomain discovery through the `Host` header against the IP,
         using a SecLists DNS wordlist when available and comparing against the
         baseline response **and random vhosts** (so the default vhost is not
         reported as a finding). It then tries DNS subdomain resolution for
@@ -542,6 +627,9 @@ Fixed `orchestrator.py` pipeline:
 5. **Report** (`phases/report.py`)
    - Writes `targets/<ip>/report.md` with ports, findings, candidates, analyst
      decisions and command history.
+   - Adds a **deterministic web analysis** (directories to recurse, 200 files,
+     401/403 paths, suggested fuzzing commands and vhost status) that is
+     generated even if the LLM answer is short or unavailable.
 
 `--auto` mode: after the initial recon, it chains whatever the analyst
 recommends (recon/enum/exploit_search) until `report`/`manual_review` or until
@@ -704,6 +792,10 @@ hoprecon 10.10.11.x --users-file users.txt
 
 # Run only AD enumeration with your user list
 python3 phases/enum.py 10.10.11.x --service ad --users-file users.txt --force
+
+# Mask traffic with proxychains (configure it first)
+hoprecon 10.10.11.x --mask
+# aliases: --enmask, --anonymize
 ```
 
 **Where results go:** `./targets/<target>/` in the directory you run
@@ -731,6 +823,7 @@ hoprecon <ip|host> [<ip|host> ...] [options]
 | `--no-llm` | Skip Ollama; run recon/enum/exploit_search/report and stop. |
 | `--domain DOMAIN` | Base domain for vhost/subdomain testing (e.g. `target.htb`). Equivalent to `HOPRECON_DOMAIN`. |
 | `--users-file FILE` / `--userlist FILE` | Known usernames file (one per line) for AD/AS-REP. Applies to every target. Equivalent to `HOPRECON_AD_USERS_FILE`. |
+| `--mask` / `--enmask` / `--anonymize` | Relaunch HopRecon under proxychains to mask your IP. Requires proxychains and a configured chain. Forces `nmap -sT`. |
 | `-h`, `--help` | Show help. |
 
 #### `phases/recon.py`
@@ -742,12 +835,13 @@ python3 phases/recon.py <ip>
 | Option | Description |
 |---|---|
 | `ip` | Target IP. Required. |
+| `--mask` / `--enmask` / `--anonymize` | Relaunch under proxychains to mask the IP. |
 | `-h`, `--help` | Show help. |
 
 #### `phases/enum.py`
 
 ```bash
-python3 phases/enum.py <ip> [--service SERVICE] [--port PORT] [--force] [--domain DOMAIN] [--users-file FILE]
+python3 phases/enum.py <ip> [--service SERVICE] [--port PORT] [--force] [--domain DOMAIN] [--users-file FILE] [--mask]
 ```
 
 | Option | Description |
@@ -758,6 +852,7 @@ python3 phases/enum.py <ip> [--service SERVICE] [--port PORT] [--force] [--domai
 | `--force` | Re-run enumeration even if already marked as done. |
 | `--domain DOMAIN` | Base domain for vhosts/subdomains. |
 | `--users-file FILE` / `--userlist FILE` | Known usernames file (one per line) for AD/AS-REP. Equivalent to `HOPRECON_AD_USERS_FILE`. |
+| `--mask` / `--enmask` / `--anonymize` | Relaunch under proxychains to mask the IP. |
 | `-h`, `--help` | Show help. |
 
 #### `phases/exploit_assist.py`
@@ -823,6 +918,24 @@ python3 phases/report.py <ip>
 | `HOPRECON_DNS` | `1` | `0` disables DNS subdomain brute force. |
 | `HOPRECON_FALLBACK_PATHS` | `2000` | Paths to probe in the Python fallback when no tool is available. |
 | `HOPRECON_RAW_MAX_LINES` | `4000` | Maximum lines saved to `raw/` for directory tools. |
+| `HOPRECON_RECURSE` | `1` | `0` disables recursive fuzzing of discovered directories. |
+| `HOPRECON_RECURSE_DEPTH` | `1` | Maximum recursion depth. |
+| `HOPRECON_RECURSE_MAX` | `4` | Maximum directories to fuzz per level. |
+| `HOPRECON_RECURSE_LIMIT` | `1000` | Lines from the main wordlist used for recursion. |
+| `HOPRECON_RECURSE_WORDLIST` | — | Custom recursion wordlist (otherwise the main one is truncated). |
+| `HOPRECON_RECURSE_TIMEOUT` | `240` | Timeout (s) for each recursive fuzz run. |
+| `HOPRECON_EXTENSIONS` | `php,html,htm,txt,json,bak,old,zip` | Extensions appended to each word in recursion and in the main extension pass. Empty disables them. |
+| `HOPRECON_EXT_PASS` | `1` | `0` disables the main-site extension pass. |
+| `HOPRECON_EXT_LIMIT` | `1500` | Main wordlist words used in the extension pass. |
+| `HOPRECON_EXT_TIMEOUT` | `300` | Timeout (s) for the main extension pass. |
+| `HOPRECON_EXT_MAX_LINES` | `30000` | Maximum lines of the extension-augmented wordlist. |
+| `HOPRECON_PROXY` | `0` | `1` enables mask mode (same as `--mask`). |
+| `HOPRECON_MASK` | `0` | Alias of `HOPRECON_PROXY`. |
+| `HOPRECON_PROXYCHAINS_CONFIG` | — | proxychains4 config file (`-f`). With proxychains3 use `~/.proxychains/proxychains.conf` or `/etc/proxychains.conf`. |
+| `HOPRECON_PROXY_NMAP_PORTS` | `--top-ports 1000` in mask mode | Fast-scan ports with proxy: `all`, a number (top N) or a range/list (`1-1000,22,80`). |
+| `HOPRECON_THREADS` | `40` (normal), `10` (mask mode) | Directory/vhost/DNS tool threads. |
+| `HOPRECON_PROXY_THREADS` | `10` | Default threads in mask mode if `HOPRECON_THREADS` is not set. |
+| `HOPRECON_DELAY` | `0` | Delay between requests: seconds (`0.5`) or milliseconds (`500ms`). Mapped to each tool's flag. |
 | `HOPRECON_OS_DETECT` | `0` | `1` forces `nmap -O --osscan-limit` only when `-sV`/`-sC` did not identify the OS (adds time). |
 | `HOPRECON_AD_USERS_FILE` | — | Known usernames file (one per line) for AD/AS-REP; takes priority and is equivalent to `--users-file`. |
 | `HOPRECON_AD_USER_WORDLIST` | Auto-detect (SecLists/nmap) | Username wordlist for AS-REP roasting (`GetNPUsers.py`) when `--users-file`/`HOPRECON_AD_USERS_FILE` is not set. |
@@ -837,6 +950,52 @@ python3 phases/report.py <ip>
 
 Directory tool preference order:
 `gobuster` → `feroxbuster` → `ffuf` → `wfuzz` → `dirb` → `dirsearch`.
+
+### Mask mode (proxychains)
+
+For bug bounties or environments where you do not want your public IP to
+make every request, use `--mask` (aliases `--enmask`/`--anonymize`):
+
+```bash
+# Option 1: proxychains default config
+hoprecon 10.10.11.x --mask
+
+# Option 2: custom config (proxychains4)
+export HOPRECON_PROXYCHAINS_CONFIG="$HOME/.proxychains/hoprecon.conf"
+hoprecon 10.10.11.x --mask
+
+# Or via environment
+HOPRECON_PROXY=1 hoprecon 10.10.11.x
+```
+
+HopRecon relaunches itself once under `proxychains4`/`proxychains`, so the
+HTTP requests made by Python go through the proxy too (not only `nmap`,
+`wfuzz`, `gobuster`, etc.). Requirements and limits:
+
+- proxychains must be installed and a working proxy chain configured.
+  HopRecon does not ship proxies.
+- With `proxychains4` use `HOPRECON_PROXYCHAINS_CONFIG` to select the file.
+  With `proxychains3` (the classic Kali wrapper) use
+  `~/.proxychains/proxychains.conf` or `/etc/proxychains.conf`; if you set
+  `HOPRECON_PROXYCHAINS_CONFIG`, HopRecon creates a temporary `HOME` with that
+  config so proxychains3 uses it.
+- Enable `proxy_dns` in the config if you want DNS lookups to go through the
+  proxy too (otherwise they may use your normal resolver).
+- Ollama is queried from a subprocess without `LD_PRELOAD`, so the analyst
+  keeps working even if proxychains ignores `localnet` (some proxychains3
+  builds do). Still, add `localnet 127.0.0.0/255.0.0.0` and
+  `localnet ::1/128` to the config for other local services.
+- `nmap` is forced to `-sT` (TCP connect) and `-n`; raw SYN and `nmap -O`
+  do not work through proxychains. The fast scan defaults to
+  `--top-ports 1000`; set `HOPRECON_PROXY_NMAP_PORTS=all` for `-p-` or pass a
+  range.
+- Mask mode lowers threads to 10 (`HOPRECON_PROXY_THREADS`), and you can add
+  `HOPRECON_DELAY=0.5` (or `500ms`) to space out requests and reduce the risk
+  of blocking/WAF. You can also set `HOPRECON_THREADS`.
+- SMB/RPC/LDAP/Kerberos may not work through a generic SOCKS proxy; check
+  `raw/` and use direct mode for that part if needed.
+- If you request `--mask` and proxychains is missing, HopRecon aborts instead
+  of scanning directly so your IP is not leaked.
 
 ### Ollama from inside a container
 
