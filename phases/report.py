@@ -52,6 +52,40 @@ def build(ip: str) -> Path:
         lines.append("_Sin puertos registrados todavía._")
     lines.append("")
 
+    lines.append("## Vhosts / subdominios")
+    vhosts = s.get("vhosts", [])
+    if vhosts:
+        lines.append("| Puerto | Host | Estado | Tamaño | Título / origen | Fuente |")
+        lines.append("|---|---|---|---|---|---|")
+        for v in vhosts:
+            host = str(v.get("host", "")).replace("|", "\\|")
+            title = str(v.get("title", "") or "").replace("|", "\\|")
+            status = "" if v.get("status") is None else v.get("status")
+            length = "" if v.get("length") is None else v.get("length")
+            lines.append(
+                f"| {v.get('port', '')} | {host} | {status} | {length} | {title} | {v.get('source', '')} |"
+            )
+    else:
+        lines.append("_Sin vhosts/subdominios detectados todavía._")
+    lines.append("")
+
+    lines.append("## Rutas web descubiertas")
+    web_paths = s.get("web_paths", [])
+    if web_paths:
+        lines.append("| Puerto | Host | Ruta | Estado | Tamaño |")
+        lines.append("|---|---|---|---|---|")
+        for p in web_paths[:300]:
+            path = str(p.get("path", "")).replace("|", "\\|")
+            host = str(p.get("host", "")).replace("|", "\\|")
+            lines.append(
+                f"| {p.get('port', '')} | {host} | `{path}` | {p.get('status', '')} | {p.get('size', '')} |"
+            )
+        if len(web_paths) > 300:
+            lines.append(f"\n_... y {len(web_paths) - 300} rutas más (ver `raw/`)._")
+    else:
+        lines.append("_Sin rutas web registradas todavía._")
+    lines.append("")
+
     lines.append("## Hallazgos")
     if s["findings"]:
         for f in s["findings"]:

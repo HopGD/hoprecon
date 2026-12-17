@@ -54,28 +54,63 @@ explotación manual.
 
 Si en los hallazgos ves herramientas no disponibles o salidas vacías/erróneas \
 (rc 127, timeouts), no des por buena la enumeración: prioriza completarla o \
-pasar a manual_review.
+pasar a manual_review. Si hay vhosts/subdominios o rutas web interesantes, \
+tenlos en cuenta para decidir si falta enumerar algún vhost concreto.
 
-Estado actual de la máquina (JSON):
+Estado actual de la máquina (JSON, resumido para no saturar el contexto):
 {state_json}
 
 Responde EXCLUSIVAMENTE en este formato, sin texto extra antes o después:
 
 RAZONAMIENTO: <2-4 frases explicando qué llama la atención del estado actual>
 SIGUIENTE_FASE: <una de: recon_fast, recon_full, enum_http, enum_https, enum_smb, enum_ftp, enum_generic, exploit_search, report, manual_review>
-DETALLE: <si aplica, puerto/servicio concreto sobre el que actuar, o nombre de CVE/exploit conocido a buscar, en una línea>
+DETALLE: <si aplica, puerto/servicio/vhost concreto sobre el que actuar, o nombre de CVE/exploit conocido a buscar, en una línea>
 """
+
+
+def _truncate(value, limit: int = 500) -> str:
+    text = "" if value is None else str(value)
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _compact_state(state: dict) -> dict:
+    """Reduce el estado para que el prompt no sea gigante ni tarde una eternidad."""
+    findings = state.get("findings", [])
+    history = state.get("history", [])
+    return {
+        "ip": state.get("ip"),
+        "ports": state.get("ports", []),
+        "services_done": state.get("services_done", []),
+        "findings": [
+            {
+                "phase": f.get("phase"),
+                "severity": f.get("severity"),
+                "summary": _truncate(f.get("summary"), 300),
+                "detail": _truncate(f.get("detail"), 600),
+            }
+            for f in findings[-60:]
+        ],
+        "vhosts": state.get("vhosts", [])[-40:],
+        "web_paths": state.get("web_paths", [])[-80:],
+        "credentials": state.get("credentials", [])[-20:],
+        "exploit_candidates": state.get("exploit_candidates", [])[-20:],
+        "history": [
+            {"phase": h.get("phase"), "returncode": h.get("returncode"), "cmd": _truncate(h.get("cmd"), 250)}
+            for h in history[-30:]
+        ],
+    }
 
 
 def analyze(ip: str, model: str | None = None) -> dict:
     s = st.load(ip)
-    prompt = PROMPT_TEMPLATE.format(state_json=json.dumps(s, indent=2, ensure_ascii=False))
+    prompt = PROMPT_TEMPLATE.format(
+        state_json=json.dumps(_compact_state(s), indent=2, ensure_ascii=False)
+    )
 
     kwargs = {"model": model} if model else {}
     raw = ask(prompt, **kwargs)
 
     if raw.startswith("[ollama_client]"):
-        print(raw, file=sys.stderr)
         parsed = {
             "razonamiento": raw,
             "siguiente_fase": "manual_review",
@@ -97,9 +132,7 @@ def _parse(raw: str) -> dict:
     siguiente = _field(raw, "SIGUIENTE_FASE")
     detalle = _field(raw, "DETALLE")
 
-    siguiente_norm = (siguiente or "").strip().lower()
-    if siguiente_norm not in VALID_NEXT:
-        siguiente_norm = "manual_review"
+    siguiente_norm = _normalize_phase(siguiente)
 
     return {
         "razonamiento": razonamiento,
@@ -108,9 +141,22 @@ def _parse(raw: str) -> dict:
     }
 
 
+def _normalize_phase(value: str) -> str:
+    text = (value or "").strip().lower().strip("`*_ ")
+    for phase in VALID_NEXT:
+        if re.search(rf"\b{re.escape(phase)}\b", text):
+            return phase
+    return "manual_review"
+
+
 def _field(raw: str, name: str) -> str:
-    m = re.search(rf"{name}:\s*(.*)", raw)
-    return m.group(1).strip() if m else ""
+    # Tolera markdown, mayúsculas/minúsculas y espacios antes del nombre.
+    m = re.search(rf"^\s*[-*#>\s]*{name}\s*:\s*(.*)$", raw or "", re.I | re.M)
+    if not m:
+        m = re.search(rf"{name}\s*:\s*(.*)", raw or "", re.I)
+    if not m:
+        return ""
+    return m.group(1).strip().strip("`*_ ").strip()
 
 
 if __name__ == "__main__":

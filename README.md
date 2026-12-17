@@ -34,15 +34,24 @@ Pipeline fijo de `orchestrator.py`:
 2. **Enumeración** (`phases/enum.py`)
    - **HTTP/HTTPS**:
      1. Descarga la home (status, cabeceras, título, tamaño, enlaces y
-        hostnames detectados).
-     2. `whatweb` y `nikto` si están instalados.
-     3. Descubrimiento de directorios/ficheros con la primera herramienta
-        disponible: `wfuzz`, `gobuster`, `feroxbuster`, `ffuf`, `dirb` o
+        hostnames detectados). Detecta si la IP redirige a un dominio/vhost
+        (`Location`) y, si es así, vuelve a pedir la home con
+        `Host: <dominio>` para enumerar el sitio real.
+     2. `whatweb` y `nikto` si están instalados (`nikto` con `-vhost` cuando
+        hay dominio).
+     3. Calibra falsos 404/wildcards con rutas aleatorias y filtra esa firma
+        para no llenar el informe de ruido.
+     4. Descubrimiento de directorios/ficheros con la primera herramienta
+        disponible: `gobuster`, `feroxbuster`, `ffuf`, `wfuzz`, `dirb` o
         `dirsearch`. Si no hay ninguna, falla o no hay wordlist, usa un sondeo
-        HTTP en Python con una lista de rutas comunes.
-     4. Descubrimiento de vhosts/subdominios mediante cabecera `Host` contra la
-        IP, comparando status, título y tamaño con la respuesta base. Si
-        detecta un dominio, también prueba resolución DNS de subdominios.
+        HTTP en Python con una lista de rutas comunes. Se prueban tanto el
+        sitio principal como los vhosts encontrados, enviando el `Host`
+        correcto pero conectando siempre a la IP.
+     5. Descubrimiento de vhosts/subdominios mediante cabecera `Host` contra la
+        IP, usando una wordlist de DNS de SecLists si existe y comparando
+        contra la respuesta base **y contra vhosts aleatorios** (para no marcar
+        el vhost por defecto como hallazgo). Después prueba resolución DNS de
+        subdominios para los dominios detectados o `--domain`.
    - **SMB**: `enum4linux-ng` (o `enum4linux`) y `smbclient -L`.
    - **FTP**: login anónimo con `ftplib` de la librería estándar.
    - **Otros servicios**: captura de banner con socket.
@@ -116,45 +125,127 @@ git clone https://github.com/HopGD/hoprecon.git
 cd hoprecon
 ```
 
-No hay dependencias Python que instalar.
+No hay dependencias Python que instalar. Para usarlo como comando desde
+cualquier directorio, enlaza el lanzador `hoprecon` en tu `PATH`:
+
+```bash
+sudo ln -sf "$(pwd)/hoprecon" /usr/local/bin/hoprecon
+# o, si prefieres /bin:
+sudo ln -sf "$(pwd)/hoprecon" /bin/hoprecon
+```
+
+El lanzador resuelve su propia ruta real, así que puedes moverlo o
+symlinkearlo sin romper los imports de `lib/` y `phases/`.
+
+### Usar HopRecon dentro del contenedor `hop_lab` (Docker)
+
+El proyecto del lab (`Lab/dockerfile`) ya monta dos volúmenes:
+
+- `HOP_HOME` → `/home/kali`: tu carpeta de trabajo; ahí se crean los `targets/`.
+- `HOP_TOOLS` → `/tools`: carpeta para herramientas propias.
+
+Al arrancar el contenedor y cada vez que `Hop_Lab_Manager.py` abre una shell se
+ejecuta `hop-tools-init`, que enlaza en `/usr/local/bin` cada herramienta que
+encuentre en `/tools`. No hay que reconstruir la imagen ni tocar el contenedor:
+basta con dejar el repo de HopRecon dentro de la carpeta `HOP_TOOLS` del host
+(definida en `Lab/dockerfile/.env`):
+
+```bash
+# En el host, dentro de HOP_TOOLS (por ejemplo ~/Descargas/tools)
+git clone https://github.com/HopGD/hoprecon.git
+# o copia tu copia local:
+cp -a /ruta/a/hoprecon ~/Descargas/tools/hoprecon
+```
+
+El repo tiene que estar completo dentro de `/tools/hoprecon` (con
+`orchestrator.py`, `lib/`, `phases/` y el lanzador `hoprecon`). Un symlink del
+host a una ruta que no esté montada dentro del contenedor no se resolverá
+dentro; si quieres enlazar en vez de copiar, monta también esa ruta o apunta
+`HOP_TOOLS` a la carpeta que contiene el repo.
+
+Dentro del contenedor:
+
+```bash
+cd /home/kali
+hoprecon 10.129.143.231
+```
+
+Los resultados se crean en `./targets/10.129.143.231/` del directorio desde el
+que lances el comando, es decir `/home/kali/targets/...` dentro del contenedor,
+que en el host aparece dentro de `HOP_HOME`.
+
+Si añades el repo con el contenedor ya arrancado, abre una shell nueva desde el
+menú (o ejecuta `hop-tools-init` dentro del contenedor) y `hoprecon` aparecerá
+en el `PATH`. Si no usas el lab de Docker sino un contenedor propio, monta el
+repo en `/tools/hoprecon` y enlaza `hoprecon/hoprecon` en `/usr/local/bin` (o
+añade `/tools/hoprecon` al `PATH`).
+
+**Ollama con el lab:** el contenedor usa `network_mode: host`, así que
+`localhost:11434` dentro del contenedor es tu host y Ollama funciona sin tocar
+nada. Si usas otro contenedor sin red host, exporta
+`HOPRECON_OLLAMA_URL=http://host.docker.internal:11434/api/generate` (o la IP
+del gateway) o lanza HopRecon con `--no-llm`.
 
 ### Uso rápido
 
 ```bash
 # Pipeline fijo completo
-python3 orchestrator.py 10.10.11.x
+hoprecon 10.10.11.x
+# equivalente: python3 orchestrator.py 10.10.11.x
 
-# Varias IPs
-python3 orchestrator.py 10.10.11.x 10.10.11.y
+# Varias IPs / hosts
+hoprecon 10.10.11.x 10.10.11.y
+
+# Lista desde fichero (un objetivo por línea, # para comentarios)
+hoprecon -f targets.txt
+
+# Lista separada por comas
+hoprecon 10.10.11.1,10.10.11.2
 
 # Modo automático guiado por el analista
-python3 orchestrator.py 10.10.11.x --auto
+hoprecon 10.10.11.x --auto
+
+# Sin Ollama (no espera al analista)
+hoprecon 10.10.11.x --no-llm
 
 # Rehacer la enumeración aunque ya estuviera marcada como hecha
-python3 orchestrator.py 10.10.11.x --force-enum
+hoprecon 10.10.11.x --force-enum
+
+# Dominio base para vhosts/subdominios (típico en HTB)
+hoprecon 10.10.11.x --domain target.htb
 
 # Elegir modelo de Ollama
-python3 orchestrator.py 10.10.11.x --model llama3
+hoprecon 10.10.11.x --model llama3
 
-# Forzar wfuzz y una wordlist concreta
-HOPRECON_DIR_TOOL=wfuzz HOPRECON_WORDLIST=/ruta/wordlist.txt \
-  python3 orchestrator.py 10.10.11.x --force-enum
+# Forzar una herramienta y una wordlist concreta
+HOPRECON_DIR_TOOL=gobuster HOPRECON_WORDLIST=/ruta/wordlist.txt \
+  hoprecon 10.10.11.x --force-enum
 ```
+
+**Dónde se guardan los resultados:** en `./targets/<objetivo>/` del
+directorio desde el que lanzas `hoprecon`, no en la carpeta del repositorio.
+Así puedes lanzarlo desde `/home/kali/HTB/50/34` y tener ahí su `targets/`,
+y desde otro directorio tener otro `targets/` distinto. Se puede cambiar la
+raíz con `HOPRECON_TARGETS_DIR=/ruta/a/mis/targets`.
 
 ### Referencia de CLI
 
 #### `orchestrator.py`
 
 ```bash
-python3 orchestrator.py <ip> [<ip> ...] [opciones]
+hoprecon <ip|host> [<ip|host> ...] [opciones]
+# o: python3 orchestrator.py <ip|host> [<ip|host> ...] [opciones]
 ```
 
 | Parámetro | Descripción |
 |---|---|
-| `ip ...` | Una o varias IPs objetivo. Obligatorio. |
+| `targets ...` | Una o varias IPs/hosts, una lista separada por comas o la ruta a un fichero. |
+| `-f`, `--targets-file` | Fichero con un objetivo por línea (se ignoran comentarios con `#`). Se puede repetir. |
 | `--auto` | Encadena automáticamente las fases que recomiende el analista. |
 | `--force-enum` | Repite la enumeración aunque ya estuviera completada en el estado. |
-| `--model MODELO` | Modelo de Ollama a usar. Por defecto, el de `lib/ollama_client.py`. |
+| `--model MODELO` | Modelo de Ollama a usar. Por defecto, el de `lib/ollama_client.py` o `HOPRECON_OLLAMA_MODEL`. |
+| `--no-llm` | No llama a Ollama; hace recon/enum/exploit_search/report y para. |
+| `--domain DOMINIO` | Dominio base para probar vhosts/subdominios (ej. `target.htb`). Equivale a `HOPRECON_DOMAIN`. |
 | `-h`, `--help` | Muestra la ayuda. |
 
 #### `phases/recon.py`
@@ -171,7 +262,7 @@ python3 phases/recon.py <ip>
 #### `phases/enum.py`
 
 ```bash
-python3 phases/enum.py <ip> [--service SERVICIO] [--port PUERTO] [--force]
+python3 phases/enum.py <ip> [--service SERVICIO] [--port PUERTO] [--force] [--domain DOMINIO]
 ```
 
 | Parámetro | Descripción |
@@ -180,6 +271,7 @@ python3 phases/enum.py <ip> [--service SERVICIO] [--port PUERTO] [--force]
 | `--service SERVICIO` | Enumera solo ese servicio (`http`, `https`, `smb`, `ftp`, etc.). `http` incluye HTTPS. Si se omite, enumera todos. |
 | `--port PUERTO` | Enumera solo ese puerto. |
 | `--force` | Repite la enumeración aunque ya estuviera marcada como hecha. |
+| `--domain DOMINIO` | Dominio base para vhosts/subdominios. |
 | `-h`, `--help` | Muestra la ayuda. |
 
 #### `phases/exploit_assist.py`
@@ -232,13 +324,26 @@ python3 phases/report.py <ip>
 
 | Variable | Por defecto | Descripción |
 |---|---|---|
+| `HOPRECON_TARGETS_DIR` | `./targets` (CWD) | Raíz donde se crean las carpetas de cada objetivo. |
 | `HOPRECON_WORDLIST` | Autodetección | Ruta a la wordlist de directorios. |
-| `HOPRECON_DIR_TOOL` | Primera disponible | Fuerza la herramienta de directorios: `wfuzz`, `gobuster`, `feroxbuster`, `ffuf`, `dirb` o `dirsearch`. |
+| `HOPRECON_VHOST_WORDLIST` | Autodetección (SecLists DNS) | Wordlist para vhosts/subdominios. |
+| `HOPRECON_DOMAIN` | — | Dominio base para probar vhosts/subdominios (ej. `target.htb`). |
+| `HOPRECON_DIR_TOOL` | Primera disponible | Fuerza la herramienta de directorios: `gobuster`, `feroxbuster`, `ffuf`, `wfuzz`, `dirb` o `dirsearch`. |
+| `HOPRECON_DIR_TIMEOUT` | `600` | Timeout (s) del fuzzing de directorios principal. |
+| `HOPRECON_VHOST_FUZZ_TIMEOUT` | `300` | Timeout (s) del fuzzing de cada vhost. |
+| `HOPRECON_MAX_VHOST_FUZZ` | `2` | Número máximo de vhosts a los que fuzzear directorios. |
+| `HOPRECON_VHOST_LIMIT` | `2000` | Nombres de la wordlist de vhosts a probar por `Host` header. |
+| `HOPRECON_DNS_LIMIT` | `300` | Nombres a resolver por DNS por dominio. |
+| `HOPRECON_DNS` | `1` | `0` desactiva el brute force DNS de subdominios. |
+| `HOPRECON_FALLBACK_PATHS` | `2000` | Rutas a probar en el sondeo Python si no hay herramienta. |
 | `HOPRECON_OLLAMA_URL` | `http://localhost:11434/api/generate` | URL completa de la API de Ollama. Tiene prioridad sobre `OLLAMA_HOST`. |
 | `OLLAMA_HOST` | — | Alternativa a `HOPRECON_OLLAMA_URL`; acepta `host:puerto` o una URL. |
+| `HOPRECON_OLLAMA_MODEL` | El de `lib/ollama_client.py` | Modelo por defecto si no se pasa `--model`. |
+| `HOPRECON_OLLAMA_TIMEOUT` | `900` | Timeout (s) de la generación de Ollama. |
+| `HOPRECON_OLLAMA_PROGRESS` | `1` | `0` desactiva el indicador de progreso por stderr. |
 
 Orden de preferencia de herramientas de directorios:
-`wfuzz` → `gobuster` → `feroxbuster` → `ffuf` → `dirb` → `dirsearch`.
+`gobuster` → `feroxbuster` → `ffuf` → `wfuzz` → `dirb` → `dirsearch`.
 
 ### Ollama desde dentro de un contenedor
 
@@ -257,29 +362,48 @@ bridge, arranca Ollama escuchando en `0.0.0.0` o usa la IP/gateway correcta.
 
 Modelo por defecto en `lib/ollama_client.py`:
 `richardyoung/qwen4-35b-a3b-rebel-think-uncensored:Q3_K_S`. Puedes cambiarlo
-con `--model` o editando `DEFAULT_MODEL`.
+con `--model`, con `HOPRECON_OLLAMA_MODEL` o editando `DEFAULT_MODEL`.
+
+El cliente de Ollama ignora `http_proxy`/`https_proxy` (para no mandar
+`localhost` a través de un proxy), comprueba `/api/tags` antes de generar
+(falla en segundos si Ollama no está), usa streaming para que las
+generaciones largas no corten por timeout y, si el modelo pedido no existe,
+usa el primer modelo instalado. Si aun así tarda, sube
+`HOPRECON_OLLAMA_TIMEOUT` o usa `--no-llm`.
 
 ### Salidas
 
 ```
-targets/
-└── <ip>/
-    ├── state.json   # puertos, hallazgos, candidatos, decisiones e histórico
-    ├── raw/         # salida cruda de cada herramienta y sondeos
-    └── report.md    # informe final
+./targets/              # dentro del directorio desde el que lanzas el comando
+└── <objetivo>/
+    ├── state.json      # puertos, hallazgos, vhosts, rutas, candidatos, decisiones e histórico
+    ├── raw/            # salida cruda de cada herramienta y sondeos
+    └── report.md       # informe final
 ```
 
-`targets/` está en `.gitignore`.
+`targets/` está en `.gitignore`. Usa `HOPRECON_TARGETS_DIR` si quieres una
+raíz distinta.
 
 ### Solución de problemas
 
 - **`enum_http` se salta el target**: ya estaba marcado como hecho en
-  `state.json`. Usa `--force-enum` o borra `targets/<ip>/state.json`.
-- **No encuentra wordlist**: define `HOPRECON_WORDLIST=/ruta/wordlist.txt`.
-- **Falta `wfuzz`/`gobuster`/etc.**: se usa el sondeo HTTP en Python; puedes
+  `state.json`. Usa `--force-enum` o borra `targets/<objetivo>/state.json`.
+- **El fuzzing no encuentra directorios**: comprueba que la web no redirige a
+  un vhost; HopRecon detecta el `Location` y reutiliza el `Host` correcto. Si
+  el dominio no aparece en la página, pásalo con `--domain target.htb`. Revisa
+  también `raw/<herramienta>_<puerto>.txt` y que la wordlist tenga las rutas
+  buscadas. Con `--force-enum` repites la enumeración.
+- **No encuentra wordlist**: define `HOPRECON_WORDLIST=/ruta/wordlist.txt` y,
+  para vhosts, `HOPRECON_VHOST_WORDLIST=/ruta/subdominios.txt`.
+- **Falta `gobuster`/`wfuzz`/etc.**: se usa el sondeo HTTP en Python; puedes
   instalar la herramienta que prefieras y forzarla con `HOPRECON_DIR_TOOL`.
 - **No hay conexión con Ollama**: revisa `HOPRECON_OLLAMA_URL`/`OLLAMA_HOST` y
-  que Ollama esté levantado (`ollama serve`).
+  que Ollama esté levantado (`ollama serve`). Si no lo necesitas, usa
+  `--no-llm`.
+- **Ollama tarda o se queda colgado**: el cliente ya usa streaming y comprueba
+  la conexión antes; sube `HOPRECON_OLLAMA_TIMEOUT` (por defecto 900 s), revisa
+  que el modelo exista (`ollama list`) o usa un modelo más pequeño con
+  `--model`.
 - **Una herramienta devuelve rc 127 o error**: HopRecon lo registra en
   `raw/` y en los hallazgos; no se interpreta como resultado válido.
 
@@ -311,15 +435,24 @@ Fixed `orchestrator.py` pipeline:
 2. **Enumeration** (`phases/enum.py`)
    - **HTTP/HTTPS**:
      1. Fetch the homepage (status, headers, title, size, links and detected
-        hostnames).
-     2. `whatweb` and `nikto` when installed.
-     3. Directory/file discovery with the first available tool: `wfuzz`,
-        `gobuster`, `feroxbuster`, `ffuf`, `dirb` or `dirsearch`. If none is
+        hostnames). Detect whether the IP redirects to a domain/vhost
+        (`Location`) and, if so, re-fetch the homepage with `Host: <domain>`
+        to enumerate the real site.
+     2. `whatweb` and `nikto` when installed (`nikto` with `-vhost` when a
+        domain is known).
+     3. Calibrate false 404s/wildcards with random paths and filter that
+        signature to avoid flooding the report with noise.
+     4. Directory/file discovery with the first available tool: `gobuster`,
+        `feroxbuster`, `ffuf`, `wfuzz`, `dirb` or `dirsearch`. If none is
         available, fails or there is no wordlist, it falls back to a pure
-        Python HTTP probe using common paths.
-     4. Vhost/subdomain discovery through the `Host` header against the IP,
-        comparing status, title and size with the baseline response. If a
-        domain is detected, it also tries DNS subdomain resolution.
+        Python HTTP probe using common paths. Both the main site and discovered
+        vhosts are tested, sending the right `Host` header while always
+        connecting to the IP.
+     5. Vhost/subdomain discovery through the `Host` header against the IP,
+        using a SecLists DNS wordlist when available and comparing against the
+        baseline response **and random vhosts** (so the default vhost is not
+        reported as a finding). It then tries DNS subdomain resolution for
+        detected domains or `--domain`.
    - **SMB**: `enum4linux-ng` (or `enum4linux`) and `smbclient -L`.
    - **FTP**: anonymous login using stdlib `ftplib`.
    - **Other services**: socket banner grab.
@@ -391,45 +524,126 @@ git clone https://github.com/HopGD/hoprecon.git
 cd hoprecon
 ```
 
-There are no Python dependencies to install.
+There are no Python dependencies to install. To use it as a command from any
+directory, symlink the `hoprecon` launcher into your `PATH`:
+
+```bash
+sudo ln -sf "$(pwd)/hoprecon" /usr/local/bin/hoprecon
+# or, if you prefer /bin:
+sudo ln -sf "$(pwd)/hoprecon" /bin/hoprecon
+```
+
+The launcher resolves its own real path, so you can move or symlink it without
+breaking the `lib/` and `phases/` imports.
+
+### Using HopRecon inside the `hop_lab` container (Docker)
+
+The lab project (`Lab/dockerfile`) already mounts two volumes:
+
+- `HOP_HOME` → `/home/kali`: your working folder; `targets/` is created there.
+- `HOP_TOOLS` → `/tools`: folder for your own tools.
+
+On container start and every time `Hop_Lab_Manager.py` opens a shell,
+`hop-tools-init` runs and symlinks everything it finds in `/tools` into
+`/usr/local/bin`. No image rebuild or container patching needed: just put the
+HopRecon repo inside the host `HOP_TOOLS` folder (defined in
+`Lab/dockerfile/.env`):
+
+```bash
+# On the host, inside HOP_TOOLS (for example ~/Descargas/tools)
+git clone https://github.com/HopGD/hoprecon.git
+# or copy your local checkout:
+cp -a /path/to/hoprecon ~/Descargas/tools/hoprecon
+```
+
+The whole repo must live inside `/tools/hoprecon` (`orchestrator.py`, `lib/`,
+`phases/` and the `hoprecon` launcher). A host symlink pointing outside the
+mounted folder will not resolve inside the container; if you prefer linking,
+also mount that path or point `HOP_TOOLS` at the folder containing the repo.
+
+Inside the container:
+
+```bash
+cd /home/kali
+hoprecon 10.129.143.231
+```
+
+Results are written to `./targets/10.129.143.231/` in the directory you launch
+the command from — `/home/kali/targets/...` inside the container, which appears
+under `HOP_HOME` on the host.
+
+If you add the repo while the container is already running, open a new shell
+from the menu (or run `hop-tools-init` inside the container) and `hoprecon`
+will be in `PATH`. If you use a custom container instead of the lab, mount the
+repo at `/tools/hoprecon` and link `hoprecon/hoprecon` into `/usr/local/bin`
+(or add `/tools/hoprecon` to `PATH`).
+
+**Ollama with the lab:** the container uses `network_mode: host`, so
+`localhost:11434` inside the container is your host and Ollama works out of the
+box. With a non-host-network container, export
+`HOPRECON_OLLAMA_URL=http://host.docker.internal:11434/api/generate` (or the
+gateway IP) or run HopRecon with `--no-llm`.
 
 ### Quick start
 
 ```bash
 # Full fixed pipeline
-python3 orchestrator.py 10.10.11.x
+hoprecon 10.10.11.x
+# equivalent: python3 orchestrator.py 10.10.11.x
 
-# Multiple IPs
-python3 orchestrator.py 10.10.11.x 10.10.11.y
+# Multiple IPs / hosts
+hoprecon 10.10.11.x 10.10.11.y
+
+# Target list from a file (one per line, # for comments)
+hoprecon -f targets.txt
+
+# Comma-separated list
+hoprecon 10.10.11.1,10.10.11.2
 
 # Analyst-driven automatic mode
-python3 orchestrator.py 10.10.11.x --auto
+hoprecon 10.10.11.x --auto
+
+# Without Ollama (do not wait for the analyst)
+hoprecon 10.10.11.x --no-llm
 
 # Re-run enumeration even if it was already marked as done
-python3 orchestrator.py 10.10.11.x --force-enum
+hoprecon 10.10.11.x --force-enum
+
+# Base domain for vhosts/subdomains (typical on HTB)
+hoprecon 10.10.11.x --domain target.htb
 
 # Choose an Ollama model
-python3 orchestrator.py 10.10.11.x --model llama3
+hoprecon 10.10.11.x --model llama3
 
-# Force wfuzz and a specific wordlist
-HOPRECON_DIR_TOOL=wfuzz HOPRECON_WORDLIST=/path/wordlist.txt \
-  python3 orchestrator.py 10.10.11.x --force-enum
+# Force a tool and a specific wordlist
+HOPRECON_DIR_TOOL=gobuster HOPRECON_WORDLIST=/path/wordlist.txt \
+  hoprecon 10.10.11.x --force-enum
 ```
+
+**Where results go:** `./targets/<target>/` in the directory you run
+`hoprecon` from, not inside the repository directory. That way you can run it
+from `/home/kali/HTB/50/34` and keep that `targets/` there, and from another
+directory keep a separate `targets/`. Override the root with
+`HOPRECON_TARGETS_DIR=/path/to/targets`.
 
 ### CLI reference
 
 #### `orchestrator.py`
 
 ```bash
-python3 orchestrator.py <ip> [<ip> ...] [options]
+hoprecon <ip|host> [<ip|host> ...] [options]
+# or: python3 orchestrator.py <ip|host> [<ip|host> ...] [options]
 ```
 
 | Option | Description |
 |---|---|
-| `ip ...` | One or more target IPs. Required. |
+| `targets ...` | One or more IPs/hosts, a comma-separated list or a path to a file. |
+| `-f`, `--targets-file` | File with one target per line (lines starting with `#` are ignored). May be repeated. |
 | `--auto` | Automatically chain the phases recommended by the analyst. |
 | `--force-enum` | Re-run enumeration even if already completed in state. |
-| `--model MODEL` | Ollama model to use. Defaults to `lib/ollama_client.py`. |
+| `--model MODEL` | Ollama model to use. Defaults to `lib/ollama_client.py` or `HOPRECON_OLLAMA_MODEL`. |
+| `--no-llm` | Skip Ollama; run recon/enum/exploit_search/report and stop. |
+| `--domain DOMAIN` | Base domain for vhost/subdomain testing (e.g. `target.htb`). Equivalent to `HOPRECON_DOMAIN`. |
 | `-h`, `--help` | Show help. |
 
 #### `phases/recon.py`
@@ -446,7 +660,7 @@ python3 phases/recon.py <ip>
 #### `phases/enum.py`
 
 ```bash
-python3 phases/enum.py <ip> [--service SERVICE] [--port PORT] [--force]
+python3 phases/enum.py <ip> [--service SERVICE] [--port PORT] [--force] [--domain DOMAIN]
 ```
 
 | Option | Description |
@@ -455,6 +669,7 @@ python3 phases/enum.py <ip> [--service SERVICE] [--port PORT] [--force]
 | `--service SERVICE` | Enumerate only that service (`http`, `https`, `smb`, `ftp`, etc.). `http` includes HTTPS. If omitted, enumerate all. |
 | `--port PORT` | Enumerate only that port. |
 | `--force` | Re-run enumeration even if already marked as done. |
+| `--domain DOMAIN` | Base domain for vhosts/subdomains. |
 | `-h`, `--help` | Show help. |
 
 #### `phases/exploit_assist.py`
@@ -507,13 +722,26 @@ python3 phases/report.py <ip>
 
 | Variable | Default | Description |
 |---|---|---|
+| `HOPRECON_TARGETS_DIR` | `./targets` (CWD) | Root where each target folder is created. |
 | `HOPRECON_WORDLIST` | Auto-detect | Path to the directory wordlist. |
-| `HOPRECON_DIR_TOOL` | First available | Force the directory tool: `wfuzz`, `gobuster`, `feroxbuster`, `ffuf`, `dirb` or `dirsearch`. |
+| `HOPRECON_VHOST_WORDLIST` | Auto-detect (SecLists DNS) | Wordlist for vhosts/subdomains. |
+| `HOPRECON_DOMAIN` | — | Base domain for vhost/subdomain testing (e.g. `target.htb`). |
+| `HOPRECON_DIR_TOOL` | First available | Force the directory tool: `gobuster`, `feroxbuster`, `ffuf`, `wfuzz`, `dirb` or `dirsearch`. |
+| `HOPRECON_DIR_TIMEOUT` | `600` | Main directory fuzzing timeout (s). |
+| `HOPRECON_VHOST_FUZZ_TIMEOUT` | `300` | Per-vhost directory fuzzing timeout (s). |
+| `HOPRECON_MAX_VHOST_FUZZ` | `2` | Maximum number of vhosts to fuzz for directories. |
+| `HOPRECON_VHOST_LIMIT` | `2000` | Vhost wordlist names to test via `Host` header. |
+| `HOPRECON_DNS_LIMIT` | `300` | Names to resolve by DNS per domain. |
+| `HOPRECON_DNS` | `1` | `0` disables DNS subdomain brute force. |
+| `HOPRECON_FALLBACK_PATHS` | `2000` | Paths to probe in the Python fallback when no tool is available. |
 | `HOPRECON_OLLAMA_URL` | `http://localhost:11434/api/generate` | Full Ollama API URL. Takes precedence over `OLLAMA_HOST`. |
 | `OLLAMA_HOST` | — | Alternative to `HOPRECON_OLLAMA_URL`; accepts `host:port` or a URL. |
+| `HOPRECON_OLLAMA_MODEL` | `lib/ollama_client.py` default | Default model when `--model` is not passed. |
+| `HOPRECON_OLLAMA_TIMEOUT` | `900` | Ollama generation timeout (s). |
+| `HOPRECON_OLLAMA_PROGRESS` | `1` | `0` disables the stderr progress indicator. |
 
 Directory tool preference order:
-`wfuzz` → `gobuster` → `feroxbuster` → `ffuf` → `dirb` → `dirsearch`.
+`gobuster` → `feroxbuster` → `ffuf` → `wfuzz` → `dirb` → `dirsearch`.
 
 ### Ollama from inside a container
 
@@ -532,29 +760,47 @@ bridge network, start Ollama on `0.0.0.0` or use the correct host/gateway IP.
 
 Default model in `lib/ollama_client.py`:
 `richardyoung/qwen4-35b-a3b-rebel-think-uncensored:Q3_K_S`. Change it with
-`--model` or by editing `DEFAULT_MODEL`.
+`--model`, `HOPRECON_OLLAMA_MODEL` or by editing `DEFAULT_MODEL`.
+
+The Ollama client ignores `http_proxy`/`https_proxy` (so `localhost` is not
+sent through a proxy), checks `/api/tags` before generating (fails in seconds
+if Ollama is unreachable), uses streaming so long generations do not hit a
+read timeout and falls back to the first installed model when the requested
+one does not exist. If it still takes too long, raise
+`HOPRECON_OLLAMA_TIMEOUT` or use `--no-llm`.
 
 ### Output
 
 ```
-targets/
-└── <ip>/
-    ├── state.json   # ports, findings, candidates, decisions and history
-    ├── raw/         # raw output from every tool and probe
-    └── report.md    # final report
+./targets/              # inside the directory you launch the command from
+└── <target>/
+    ├── state.json      # ports, findings, vhosts, paths, candidates, decisions and history
+    ├── raw/            # raw output from every tool and probe
+    └── report.md       # final report
 ```
 
-`targets/` is listed in `.gitignore`.
+`targets/` is listed in `.gitignore`. Use `HOPRECON_TARGETS_DIR` for a
+different root.
 
 ### Troubleshooting
 
 - **`enum_http` is skipped**: it was already marked as done in `state.json`.
-  Use `--force-enum` or delete `targets/<ip>/state.json`.
-- **No wordlist found**: set `HOPRECON_WORDLIST=/path/wordlist.txt`.
-- **`wfuzz`/`gobuster`/etc. missing**: the Python HTTP probe is used; install
+  Use `--force-enum` or delete `targets/<target>/state.json`.
+- **Fuzzing finds no directories**: check whether the site redirects to a
+  vhost; HopRecon detects the `Location` and reuses the right `Host` header.
+  If the domain does not appear in the page, pass `--domain target.htb`. Also
+  check `raw/<tool>_<port>.txt` and that the wordlist contains the paths you
+  expect. Use `--force-enum` to rerun enumeration.
+- **No wordlist found**: set `HOPRECON_WORDLIST=/path/wordlist.txt` and, for
+  vhosts, `HOPRECON_VHOST_WORDLIST=/path/subdomains.txt`.
+- **`gobuster`/`wfuzz`/etc. missing**: the Python HTTP probe is used; install
   your preferred tool and force it with `HOPRECON_DIR_TOOL`.
 - **Cannot reach Ollama**: check `HOPRECON_OLLAMA_URL`/`OLLAMA_HOST` and make
-  sure Ollama is running (`ollama serve`).
+  sure Ollama is running (`ollama serve`). If you do not need it, use
+  `--no-llm`.
+- **Ollama is slow or hangs**: the client already streams and pre-checks
+  connectivity; raise `HOPRECON_OLLAMA_TIMEOUT` (default 900 s), check that the
+  model exists (`ollama list`) or use a smaller model with `--model`.
 - **A tool returns rc 127 or an error**: HopRecon records it in `raw/` and in
   the findings; it is not treated as valid output.
 
@@ -564,6 +810,7 @@ targets/
 
 ```
 hoprecon/
+├── hoprecon               # launcher script / lanzador para el PATH
 ├── orchestrator.py        # entry point / punto de entrada
 ├── analyst.py             # Ollama analyst / analista LLM
 ├── phases/
@@ -573,7 +820,7 @@ hoprecon/
 │   └── report.py          # Markdown report
 ├── lib/
 │   ├── exec_cmd.py        # command execution in current environment
-│   ├── state.py           # per-target JSON state
-│   └── ollama_client.py   # minimal Ollama client
-└── targets/               # generated per-target data (gitignored)
+│   ├── state.py           # per-target JSON state (targets root = CWD)
+│   └── ollama_client.py   # minimal Ollama client (streaming, no proxy)
+└── targets/               # generated in the CWD you launch from (gitignored)
 ```

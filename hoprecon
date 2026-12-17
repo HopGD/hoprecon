@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Lanzador de HopRecon.
+#
+# Puedes copiarlo/symlinkearlo en /usr/local/bin (o /bin):
+#   sudo ln -sf "$(pwd)/hoprecon" /usr/local/bin/hoprecon
+#
+# Si prefieres copiar el script en /bin, define HOPRECON_HOME apuntando a la
+# carpeta del repositorio (donde está orchestrator.py).
+#
+# Los resultados se guardan en ./targets/<objetivo>/ del directorio desde el
+# que ejecutes el comando, no en la carpeta del repositorio.
+set -euo pipefail
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+DIR="$(dirname "$SELF")"
+
+if [ -n "${HOPRECON_HOME:-}" ] && [ -f "${HOPRECON_HOME}/orchestrator.py" ]; then
+  DIR="$HOPRECON_HOME"
+fi
+
+if [ ! -f "$DIR/orchestrator.py" ]; then
+  echo "hoprecon: no encuentro orchestrator.py en '$DIR'." >&2
+  echo "Symlinkea este lanzador al repo o exporta HOPRECON_HOME=/ruta/al/repo." >&2
+  exit 1
+fi
+
+exec python3 "$DIR/orchestrator.py" "$@"

@@ -1,8 +1,19 @@
 """
-Estado por objetivo: cada IP tiene su carpeta en targets/<ip>/ con:
+Estado por objetivo: cada IP/host tiene su carpeta en:
+
+    <directorio-desde-el-que-lanzas-hoprecon>/targets/<objetivo>/
+
+con:
   - state.json      -> estructura acumulada (puertos, servicios, hallazgos, log de fases)
   - raw/             -> salidas crudas de cada herramienta (por si quieres revisarlas)
   - report.md        -> informe final (lo escribe phases/report.py)
+
+La carpeta `targets/` se crea en el directorio de trabajo actual (CWD), no en
+la carpeta donde está instalado HopRecon. Así puedes tener el código en
+/opt/hoprecon y lanzar `hoprecon 10.10.11.x` desde cualquier directorio sin
+que todos los targets acaben mezclados en una única carpeta gigante.
+
+Puedes cambiar la raíz con HOPRECON_TARGETS_DIR=/ruta/a/mis/targets.
 
 Esto es deliberadamente un JSON plano en disco, no una base de datos: el
 objetivo es que puedas abrir state.json a mano en cualquier momento y
@@ -13,29 +24,60 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-TARGETS_DIR = BASE_DIR / "targets"
 
 
-def target_dir(ip: str) -> Path:
-    d = TARGETS_DIR / ip
+def targets_root() -> Path:
+    """Raíz de salida: HOPRECON_TARGETS_DIR o ./targets del CWD actual."""
+    env = os.environ.get("HOPRECON_TARGETS_DIR", "").strip()
+    if env:
+        return Path(os.path.expanduser(env)).resolve()
+    return Path.cwd() / "targets"
+
+
+# Se mantiene por compatibilidad con código/imports antiguos. Lo importante
+# es que target_dir() vuelve a calcular la raíz en cada llamada.
+TARGETS_DIR = targets_root()
+
+
+def safe_name(target: str) -> str:
+    """Convierte un objetivo en un nombre de carpeta seguro.
+
+    Acepta IPs, hostnames e incluso una URL y evita que un valor como
+    `../../etc` o `foo/bar` se salga de targets/.
+    """
+    name = (target or "").strip()
+    name = re.sub(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", "", name)  # esquema http://
+    name = name.split("/", 1)[0]                              # path
+    # :puerto (solo IPv4/hostname; en IPv6 hay varios ':')
+    if name.count(":") == 1:
+        host, port = name.split(":", 1)
+        if port.isdigit():
+            name = host
+    name = re.sub(r"[^A-Za-z0-9._-]", "_", name)
+    name = name.strip(". ")
+    if name in ("", ".", ".."):
+        return "target"
+    return name
+
+
+def target_dir(target: str) -> Path:
+    d = targets_root() / safe_name(target)
     (d / "raw").mkdir(parents=True, exist_ok=True)
     return d
 
 
-def _state_path(ip: str) -> Path:
-    return target_dir(ip) / "state.json"
+def _state_path(target: str) -> Path:
+    return target_dir(target) / "state.json"
 
 
-def load(ip: str) -> dict:
-    path = _state_path(ip)
-    if path.exists():
-        return json.loads(path.read_text())
+def _default_state(target: str) -> dict:
     return {
-        "ip": ip,
+        "ip": target,
         "created_at": _now(),
         "updated_at": _now(),
         "ports": [],          # [{"port":80,"proto":"tcp","service":"http","product":"...","version":"..."}]
@@ -43,14 +85,27 @@ def load(ip: str) -> dict:
         "findings": [],       # [{"phase":..., "summary":..., "detail":..., "severity":...}]
         "credentials": [],    # [{"service":..., "user":..., "secret":..., "source":...}]
         "exploit_candidates": [],  # sugerencias de searchsploit/msf, nunca exploit code
+        "vhosts": [],         # vhosts/subdominios encontrados por Host header o DNS
+        "web_paths": [],      # directorios/ficheros encontrados en cualquier vhost
         "analyst_log": [],    # histórico de decisiones del analista (LLM)
         "history": [],        # log cronológico de comandos ejecutados
     }
 
 
-def save(ip: str, state: dict) -> None:
+def load(target: str) -> dict:
+    path = _state_path(target)
+    if path.exists():
+        state = json.loads(path.read_text())
+        # Compatibilidad con state.json antiguos.
+        for key, value in _default_state(target).items():
+            state.setdefault(key, value)
+        return state
+    return _default_state(target)
+
+
+def save(target: str, state: dict) -> None:
     state["updated_at"] = _now()
-    path = _state_path(ip)
+    path = _state_path(target)
     path.write_text(json.dumps(state, indent=2, ensure_ascii=False))
 
 
@@ -71,8 +126,8 @@ def mark_done(state: dict, label: str) -> None:
         state["services_done"].append(label)
 
 
-def save_raw(ip: str, name: str, content: str) -> Path:
-    p = target_dir(ip) / "raw" / name
+def save_raw(target: str, name: str, content: str) -> Path:
+    p = target_dir(target) / "raw" / name
     p.write_text(content)
     return p
 
