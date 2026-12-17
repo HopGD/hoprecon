@@ -24,7 +24,7 @@ from lib.ollama_client import ask
 
 VALID_NEXT = {
     "recon_fast", "recon_full",
-    "enum_http", "enum_https", "enum_smb", "enum_ftp", "enum_generic",
+    "enum_http", "enum_https", "enum_smb", "enum_ad", "enum_ftp", "enum_generic",
     "exploit_search", "report", "manual_review",
 }
 
@@ -47,9 +47,13 @@ y tecnologías (enum_http / enum_https). Es un error recomendar exploit_search \
 si queda algún servicio HTTP/HTTPS sin enum_http/enum_https hecho o si la \
 enumeración web falló por falta de herramientas: en ese caso recomienda \
 enum_http/enum_https.
-  3. Solo después de enumerar busca candidatos públicos de exploits/CVEs \
+  3. Si hay indicadores de Active Directory (puertos LDAP 389/636, Kerberos \
+88, SMB/dominio Windows, Global Catalog 3268/3269), asegúrate de que se haya \
+ejecutado enum_ad (LDAP RootDSE, usuarios/grupos/equipos anónimos, SMB/RPC, \
+AS-REP roasting) antes de pasar a exploit_search.
+  4. Solo después de enumerar busca candidatos públicos de exploits/CVEs \
 (exploit_search) para las versiones detectadas.
-  4. Después, report o manual_review para que el operador decida la \
+  5. Después, report o manual_review para que el operador decida la \
 explotación manual.
 
 Si en los hallazgos ves herramientas no disponibles o salidas vacías/erróneas \
@@ -63,7 +67,7 @@ Estado actual de la máquina (JSON, resumido para no saturar el contexto):
 Responde EXCLUSIVAMENTE en este formato, sin texto extra antes o después:
 
 RAZONAMIENTO: <2-4 frases explicando qué llama la atención del estado actual>
-SIGUIENTE_FASE: <una de: recon_fast, recon_full, enum_http, enum_https, enum_smb, enum_ftp, enum_generic, exploit_search, report, manual_review>
+SIGUIENTE_FASE: <una de: recon_fast, recon_full, enum_http, enum_https, enum_smb, enum_ad, enum_ftp, enum_generic, exploit_search, report, manual_review>
 DETALLE: <si aplica, puerto/servicio/vhost concreto sobre el que actuar, o nombre de CVE/exploit conocido a buscar, en una línea>
 """
 
@@ -77,10 +81,17 @@ def _compact_state(state: dict) -> dict:
     """Reduce el estado para que el prompt no sea gigante ni tarde una eternidad."""
     findings = state.get("findings", [])
     history = state.get("history", [])
+    ad = dict(state.get("ad", {}) or {})
+    for key in ("users", "groups", "computers", "shares", "asrep_users", "sources", "notes"):
+        items = ad.get(key)
+        if isinstance(items, list) and len(items) > 50:
+            ad[key] = items[:50] + [f"... (+{len(items) - 50} más)"]
     return {
         "ip": state.get("ip"),
+        "os": state.get("os", {}),
         "ports": state.get("ports", []),
         "services_done": state.get("services_done", []),
+        "ad": ad,
         "findings": [
             {
                 "phase": f.get("phase"),

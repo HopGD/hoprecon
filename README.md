@@ -31,6 +31,10 @@ Pipeline fijo de `orchestrator.py`:
 1. **Reconocimiento** (`phases/recon.py`)
    - `nmap -Pn -T4 --min-rate 1000 -p- <ip>` para descubrir puertos TCP.
    - `nmap -Pn -T4 -sC -sV -p<puertos> <ip>` sobre los puertos abiertos.
+   - **Sistema operativo:** se parsea de la propia salida de `-sV`/`-sC`
+     (`Service Info`, `smb-os-discovery`, `ldap-rootdse`, banners) y se muestra
+     en el escaneo y en el informe, **sin lanzar un `nmap -O` extra** que
+     ralentice el escaneo. Si quieres forzarlo, exporta `HOPRECON_OS_DETECT=1`.
 2. **Enumeración** (`phases/enum.py`)
    - **HTTP/HTTPS**:
      1. Descarga la home (status, cabeceras, título, tamaño, enlaces y
@@ -53,6 +57,21 @@ Pipeline fijo de `orchestrator.py`:
         el vhost por defecto como hallazgo). Después prueba resolución DNS de
         subdominios para los dominios detectados o `--domain`.
    - **SMB**: `enum4linux-ng` (o `enum4linux`) y `smbclient -L`.
+   - **Active Directory** (`enum_ad`): se activa automáticamente si hay
+     indicadores AD (LDAP 389/636/3268/3269, Kerberos 88/464 o dominio SMB /
+     Windows). Sin credenciales intenta:
+     - LDAP RootDSE anónimo (`ldapsearch`, o `nmap --script ldap-rootdse` como
+       fallback) para obtener dominio, base DN, DC/hostname y confirmar AD.
+     - Consultas LDAP anónimas de usuarios, grupos y equipos si el servidor lo
+       permite.
+     - SMB/RPC anónimo: `rpcclient` (`srvinfo`, `querydominfo`,
+       `enumdomusers`, `enumdomgroups`), `lookupsid.py` de impacket si hace
+       falta, y parseo de `enum4linux`/`smbclient` ya ejecutados (incluye
+       recursos compartidos).
+     - **AS-REP Roasting** sin credenciales con `GetNPUsers.py` (impacket) si
+       Kerberos está abierto y hay dominio/lista de usuarios.
+     - Revisa también la firma SMB (`smb2-security-mode`) y avisa si es débil.
+     También puedes forzarlo con `--service ad`.
    - **FTP**: login anónimo con `ftplib` de la librería estándar.
    - **Otros servicios**: captura de banner con socket.
 3. **Búsqueda de exploits** (`phases/exploit_assist.py`)
@@ -76,8 +95,11 @@ exploits por su cuenta.
 
 **Sí hace:**
 
-- Reconocimiento de puertos y versiones con nmap.
+- Reconocimiento de puertos y versiones con nmap, incluyendo sistema
+  operativo a partir de `-sV`/`-sC` (sin escaneo extra).
 - Enumeración determinista por servicio.
+- Enumeración de Active Directory sin credenciales (LDAP anónimo, SMB/RPC,
+  usuarios/grupos/equipos, recursos SMB, AS-REP roasting y firma SMB).
 - Descubrimiento web de contenido, directorios, vhosts/subdominios y
   tecnologías.
 - Búsqueda de candidatos públicos con `searchsploit`/Metasploit.
@@ -107,7 +129,9 @@ exploits por su cuenta.
 | Vulnerabilidades web | `nikto` | Se omite y se anota |
 | Directorios web | `wfuzz`, `gobuster`, `feroxbuster`, `ffuf`, `dirb`, `dirsearch` | Sondeo HTTP en Python |
 | Vhosts/subdominios | Python estándar (`urllib`, `socket`) | — |
-| SMB | `enum4linux-ng`/`enum4linux`, `smbclient` | Se omite y se anota |
+| SMB | `enum4linux-ng`/`enum4linux`, `smbclient`, `rpcclient` | Se omite y se anota |
+| Active Directory | `ldapsearch`, `rpcclient`, `smbclient`, `impacket` (`GetNPUsers.py`, `lookupsid.py`), scripts NSE de nmap | Se omite lo que falte y se anota |
+| Sistema operativo | `nmap -sV/-sC` (opcional `nmap -O` con `HOPRECON_OS_DETECT=1`) | Se infiere de banners si es posible |
 | FTP | Python estándar (`ftplib`) | — |
 | Banners genéricos | Python estándar (`socket`) | — |
 | Exploits públicos | `searchsploit`, `msfconsole` | Se omite y se anota |
@@ -268,7 +292,7 @@ python3 phases/enum.py <ip> [--service SERVICIO] [--port PUERTO] [--force] [--do
 | Parámetro | Descripción |
 |---|---|
 | `ip` | IP objetivo. Obligatorio. |
-| `--service SERVICIO` | Enumera solo ese servicio (`http`, `https`, `smb`, `ftp`, etc.). `http` incluye HTTPS. Si se omite, enumera todos. |
+| `--service SERVICIO` | Enumera solo ese servicio (`http`, `https`, `smb`, `ftp`, `ad`, etc.). `http` incluye HTTPS; `ldap`/`kerberos` equivalen a `ad`. Si se omite, enumera todos y activa AD si hay indicadores. |
 | `--port PUERTO` | Enumera solo ese puerto. |
 | `--force` | Repite la enumeración aunque ya estuviera marcada como hecha. |
 | `--domain DOMINIO` | Dominio base para vhosts/subdominios. |
@@ -337,6 +361,11 @@ python3 phases/report.py <ip>
 | `HOPRECON_DNS` | `1` | `0` desactiva el brute force DNS de subdominios. |
 | `HOPRECON_FALLBACK_PATHS` | `2000` | Rutas a probar en el sondeo Python si no hay herramienta. |
 | `HOPRECON_RAW_MAX_LINES` | `4000` | Líneas máximas que se guardan en `raw/` para herramientas de directorios. |
+| `HOPRECON_OS_DETECT` | `0` | `1` fuerza `nmap -O --osscan-limit` solo si `-sV`/`-sC` no identificaron el OS (añade tiempo). |
+| `HOPRECON_AD_USER_WORDLIST` | Autodetección (SecLists/nmap) | Wordlist de usuarios para AS-REP roasting (`GetNPUsers.py`). |
+| `HOPRECON_AD_USER_LIMIT` | `200` | Máximo de usuarios a probar en AS-REP roasting. |
+| `HOPRECON_AD_KERB_TIMEOUT` | `120` | Timeout (s) de `GetNPUsers.py`. |
+| `HOPRECON_AD_RID_MAX` | `2000` | RID máximo para `lookupsid.py` si se usa como fallback. |
 | `HOPRECON_OLLAMA_URL` | `http://localhost:11434/api/generate` | URL completa de la API de Ollama. Tiene prioridad sobre `OLLAMA_HOST`. |
 | `OLLAMA_HOST` | — | Alternativa a `HOPRECON_OLLAMA_URL`; acepta `host:puerto` o una URL. |
 | `HOPRECON_OLLAMA_MODEL` | El de `lib/ollama_client.py` | Modelo por defecto si no se pasa `--model`. |
@@ -377,8 +406,8 @@ usa el primer modelo instalado. Si aun así tarda, sube
 ```
 ./targets/              # dentro del directorio desde el que lanzas el comando
 └── <objetivo>/
-    ├── state.json      # puertos, hallazgos, vhosts, rutas, candidatos, decisiones e histórico
-    ├── raw/            # salida cruda de cada herramienta y sondeos
+    ├── state.json      # puertos, OS, AD, hallazgos, vhosts, rutas, candidatos, decisiones e histórico
+    ├── raw/            # salida cruda de cada herramienta y sondeos (incluye ad_*.txt)
     └── report.md       # informe final
 ```
 
@@ -407,6 +436,14 @@ raíz distinta.
   `--model`.
 - **Una herramienta devuelve rc 127 o error**: HopRecon lo registra en
   `raw/` y en los hallazgos; no se interpreta como resultado válido.
+- **No detecta Active Directory**: comprueba que en `state.json` aparezcan los
+  puertos LDAP/Kerberos/SMB. Puedes forzar `python3 phases/enum.py <ip>
+  --service ad --force` y revisar `raw/ad_summary.txt`, `raw/ad_ldap_*.txt`,
+  `raw/ad_rpcclient.txt` y `raw/ad_asrep.txt`. Si el LDAP requiere
+  autenticación o el SMB no permite sesión nula, esas consultas anónimas
+  fallarán (es normal); HopRecon lo anota y sigue.
+- **No aparece el sistema operativo**: `nmap -sV/-sC` no siempre lo identifica.
+  Prueba `HOPRECON_OS_DETECT=1` (más lento) o míralo en `raw/nmap_full.txt`.
 
 ---
 
@@ -433,6 +470,10 @@ Fixed `orchestrator.py` pipeline:
 1. **Recon** (`phases/recon.py`)
    - `nmap -Pn -T4 --min-rate 1000 -p- <ip>` for TCP port discovery.
    - `nmap -Pn -T4 -sC -sV -p<ports> <ip>` against open ports.
+   - **Operating system:** parsed from the `-sV`/`-sC` output itself
+     (`Service Info`, `smb-os-discovery`, `ldap-rootdse`, banners) and shown
+     in the scan output and report, **without an extra `nmap -O` scan** that
+     would slow things down. Export `HOPRECON_OS_DETECT=1` to force it.
 2. **Enumeration** (`phases/enum.py`)
    - **HTTP/HTTPS**:
      1. Fetch the homepage (status, headers, title, size, links and detected
@@ -455,6 +496,22 @@ Fixed `orchestrator.py` pipeline:
         reported as a finding). It then tries DNS subdomain resolution for
         detected domains or `--domain`.
    - **SMB**: `enum4linux-ng` (or `enum4linux`) and `smbclient -L`.
+   - **Active Directory** (`enum_ad`): enabled automatically when AD
+     indicators are present (LDAP 389/636/3268/3269, Kerberos 88/464 or an SMB
+     / Windows domain). Without credentials it tries:
+     - Anonymous LDAP RootDSE (`ldapsearch`, falling back to
+       `nmap --script ldap-rootdse`) to get the domain, base DN, DC/hostname
+       and confirm AD.
+     - Anonymous LDAP queries for users, groups and computers when the server
+       allows them.
+     - Anonymous SMB/RPC: `rpcclient` (`srvinfo`, `querydominfo`,
+       `enumdomusers`, `enumdomgroups`), impacket `lookupsid.py` as fallback,
+       and parsing of the `enum4linux`/`smbclient` output already collected
+       (including SMB shares).
+     - **AS-REP Roasting** without credentials using impacket
+       `GetNPUsers.py` when Kerberos is open and a domain/user list is known.
+     - SMB signing status (`smb2-security-mode`) with a weak-signing finding.
+     You can also force it with `--service ad`.
    - **FTP**: anonymous login using stdlib `ftplib`.
    - **Other services**: socket banner grab.
 3. **Exploit search** (`phases/exploit_assist.py`)
@@ -478,8 +535,11 @@ launches exploits on its own.
 
 **It does:**
 
-- Port/version recon with nmap.
+- Port/version recon with nmap, including OS detection from `-sV`/`-sC`
+  (no extra scan).
 - Deterministic per-service enumeration.
+- Unauthenticated Active Directory enumeration (anonymous LDAP, SMB/RPC,
+  users/groups/computers, SMB shares, AS-REP roasting and SMB signing).
 - Web content, directory, vhost/subdomain and technology discovery.
 - Public candidate search with `searchsploit`/Metasploit.
 - Manual launch of a Metasploit module you choose.
@@ -507,7 +567,9 @@ launches exploits on its own.
 | Web vulnerabilities | `nikto` | Skipped and recorded |
 | Web directories | `wfuzz`, `gobuster`, `feroxbuster`, `ffuf`, `dirb`, `dirsearch` | Python HTTP probe |
 | Vhosts/subdomains | Python stdlib (`urllib`, `socket`) | — |
-| SMB | `enum4linux-ng`/`enum4linux`, `smbclient` | Skipped and recorded |
+| SMB | `enum4linux-ng`/`enum4linux`, `smbclient`, `rpcclient` | Skipped and recorded |
+| Active Directory | `ldapsearch`, `rpcclient`, `smbclient`, impacket (`GetNPUsers.py`, `lookupsid.py`), nmap NSE scripts | Missing pieces are skipped and recorded |
+| Operating system | `nmap -sV/-sC` (optional `nmap -O` with `HOPRECON_OS_DETECT=1`) | Inferred from banners when possible |
 | FTP | Python stdlib (`ftplib`) | — |
 | Generic banners | Python stdlib (`socket`) | — |
 | Public exploits | `searchsploit`, `msfconsole` | Skipped and recorded |
@@ -667,7 +729,7 @@ python3 phases/enum.py <ip> [--service SERVICE] [--port PORT] [--force] [--domai
 | Option | Description |
 |---|---|
 | `ip` | Target IP. Required. |
-| `--service SERVICE` | Enumerate only that service (`http`, `https`, `smb`, `ftp`, etc.). `http` includes HTTPS. If omitted, enumerate all. |
+| `--service SERVICE` | Enumerate only that service (`http`, `https`, `smb`, `ftp`, `ad`, etc.). `http` includes HTTPS; `ldap`/`kerberos` are aliases for `ad`. If omitted, enumerate all and run AD when indicators are present. |
 | `--port PORT` | Enumerate only that port. |
 | `--force` | Re-run enumeration even if already marked as done. |
 | `--domain DOMAIN` | Base domain for vhosts/subdomains. |
@@ -736,6 +798,11 @@ python3 phases/report.py <ip>
 | `HOPRECON_DNS` | `1` | `0` disables DNS subdomain brute force. |
 | `HOPRECON_FALLBACK_PATHS` | `2000` | Paths to probe in the Python fallback when no tool is available. |
 | `HOPRECON_RAW_MAX_LINES` | `4000` | Maximum lines saved to `raw/` for directory tools. |
+| `HOPRECON_OS_DETECT` | `0` | `1` forces `nmap -O --osscan-limit` only when `-sV`/`-sC` did not identify the OS (adds time). |
+| `HOPRECON_AD_USER_WORDLIST` | Auto-detect (SecLists/nmap) | Username wordlist for AS-REP roasting (`GetNPUsers.py`). |
+| `HOPRECON_AD_USER_LIMIT` | `200` | Maximum number of usernames to test for AS-REP roasting. |
+| `HOPRECON_AD_KERB_TIMEOUT` | `120` | `GetNPUsers.py` timeout (s). |
+| `HOPRECON_AD_RID_MAX` | `2000` | Maximum RID for `lookupsid.py` when used as fallback. |
 | `HOPRECON_OLLAMA_URL` | `http://localhost:11434/api/generate` | Full Ollama API URL. Takes precedence over `OLLAMA_HOST`. |
 | `OLLAMA_HOST` | — | Alternative to `HOPRECON_OLLAMA_URL`; accepts `host:port` or a URL. |
 | `HOPRECON_OLLAMA_MODEL` | `lib/ollama_client.py` default | Default model when `--model` is not passed. |
@@ -776,8 +843,8 @@ one does not exist. If it still takes too long, raise
 ```
 ./targets/              # inside the directory you launch the command from
 └── <target>/
-    ├── state.json      # ports, findings, vhosts, paths, candidates, decisions and history
-    ├── raw/            # raw output from every tool and probe
+    ├── state.json      # ports, OS, AD, findings, vhosts, paths, candidates, decisions and history
+    ├── raw/            # raw output from every tool and probe (includes ad_*.txt)
     └── report.md       # final report
 ```
 
@@ -805,6 +872,14 @@ different root.
   model exists (`ollama list`) or use a smaller model with `--model`.
 - **A tool returns rc 127 or an error**: HopRecon records it in `raw/` and in
   the findings; it is not treated as valid output.
+- **Active Directory is not detected**: check that `state.json` lists the
+  LDAP/Kerberos/SMB ports. You can force `python3 phases/enum.py <ip>
+  --service ad --force` and inspect `raw/ad_summary.txt`,
+  `raw/ad_ldap_*.txt`, `raw/ad_rpcclient.txt` and `raw/ad_asrep.txt`. If LDAP
+  requires authentication or SMB disallows null sessions, those anonymous
+  queries will fail (that is expected); HopRecon records it and moves on.
+- **The OS is not shown**: `nmap -sV/-sC` does not always identify it. Try
+  `HOPRECON_OS_DETECT=1` (slower) or check `raw/nmap_full.txt`.
 
 ---
 

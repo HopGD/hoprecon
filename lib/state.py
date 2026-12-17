@@ -75,6 +75,40 @@ def _state_path(target: str) -> Path:
     return target_dir(target) / "state.json"
 
 
+def _default_ad() -> dict:
+    return {
+        "detected": False,
+        "domain": "",
+        "netbios_domain": "",
+        "forest": "",
+        "dc_hostname": "",
+        "fqdn": "",
+        "base_dn": "",
+        "ldap_url": "",
+        "ldap_anonymous": False,
+        "smb_signing": "",
+        "domain_sid": "",
+        "users": [],
+        "groups": [],
+        "computers": [],
+        "shares": [],
+        "asrep_users": [],
+        "sources": [],
+        "notes": [],
+    }
+
+
+def _default_os() -> dict:
+    return {
+        "name": "",
+        "source": "",
+        "cpe": [],
+        "details": [],
+        "hostname": "",
+        "domain": "",
+    }
+
+
 def _default_state(target: str) -> dict:
     return {
         "ip": target,
@@ -87,6 +121,8 @@ def _default_state(target: str) -> dict:
         "exploit_candidates": [],  # sugerencias de searchsploit/msf, nunca exploit code
         "vhosts": [],         # vhosts/subdominios encontrados por Host header o DNS
         "web_paths": [],      # directorios/ficheros encontrados en cualquier vhost
+        "os": _default_os(),  # sistema operativo inferido de nmap -sV/-sC (sin escaneo extra)
+        "ad": _default_ad(),  # información de Active Directory (dominio, LDAP, SMB, AS-REP...)
         "analyst_log": [],    # histórico de decisiones del analista (LLM)
         "history": [],        # log cronológico de comandos ejecutados
     }
@@ -97,8 +133,19 @@ def load(target: str) -> dict:
     if path.exists():
         state = json.loads(path.read_text())
         # Compatibilidad con state.json antiguos.
-        for key, value in _default_state(target).items():
+        defaults = _default_state(target)
+        for key, value in defaults.items():
             state.setdefault(key, value)
+        if not isinstance(state.get("os"), dict):
+            state["os"] = defaults["os"]
+        else:
+            for key, value in defaults["os"].items():
+                state["os"].setdefault(key, value)
+        if not isinstance(state.get("ad"), dict):
+            state["ad"] = defaults["ad"]
+        else:
+            for key, value in defaults["ad"].items():
+                state["ad"].setdefault(key, value)
         return state
     return _default_state(target)
 

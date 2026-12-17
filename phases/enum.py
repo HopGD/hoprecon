@@ -44,7 +44,9 @@ else:
 from pathlib import Path
 
 import argparse
+import base64
 import ftplib
+import glob
 import hashlib
 import ipaddress
 import os
@@ -128,6 +130,21 @@ IGNORED_HOSTS = {
 COMMON_DOMAINS = {"localhost", "local", "localdomain"}
 
 DIR_TOOL_ORDER = ("gobuster", "feroxbuster", "ffuf", "wfuzz", "dirb", "dirsearch")
+
+AD_PORTS = {88, 389, 464, 636, 3268, 3269}
+AD_SERVICES = {"kerberos-sec", "kerberos", "kpasswd", "ldap", "ldaps", "ldapssl"}
+NON_AD_DOMAINS = {"", "WORKGROUP", "LOCAL", "LOCALDOMAIN"}
+AD_USER_WORDLIST_CANDIDATES = [
+    "/usr/share/seclists/Usernames/top-usernames-shortlist.txt",
+    "/usr/share/seclists/Usernames/cirt-default-usernames.txt",
+    "/usr/share/nmap/nselib/data/usernames.lst",
+    "/usr/share/wordlists/seclists/Usernames/top-usernames-shortlist.txt",
+]
+AD_BUILTIN_USERS = [
+    "administrator", "guest", "krbtgt", "admin", "user", "test", "guest1",
+    "svc", "service", "sqlsvc", "backup", "web", "www", "ldap", "dns",
+    "domainadmin", "operator", "helpdesk", "support", "it", "sysadmin",
+]
 
 
 # ---------------------------------------------------------------------------
@@ -225,6 +242,10 @@ def _service_key(service: str) -> str:
         return "http"
     if s in ("smb", "microsoft-ds", "netbios-ssn"):
         return "smb"
+    if s in ("ldap", "ldaps", "ldapssl"):
+        return "ldap"
+    if s in ("kerberos-sec", "kerberos", "kpasswd"):
+        return "kerberos"
     if s == "ftp":
         return "ftp"
     return s
@@ -1359,6 +1380,843 @@ def enum_http(ip: str, port: int, s: dict, https: bool = False) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Active Directory / LDAP / Kerberos / SMB
+# ---------------------------------------------------------------------------
+
+def _ad_state(s: dict) -> dict:
+    ad = s.setdefault("ad", {})
+    defaults = {
+        "detected": False,
+        "domain": "",
+        "netbios_domain": "",
+        "forest": "",
+        "dc_hostname": "",
+        "fqdn": "",
+        "base_dn": "",
+        "ldap_url": "",
+        "ldap_anonymous": False,
+        "smb_signing": "",
+        "domain_sid": "",
+        "users": [],
+        "groups": [],
+        "computers": [],
+        "shares": [],
+        "asrep_users": [],
+        "sources": [],
+        "notes": [],
+    }
+    for key, value in defaults.items():
+        ad.setdefault(key, value)
+    return ad
+
+
+def _cap_text(text: str, max_lines: int = 3000) -> str:
+    clean = _clean(text)
+    lines = clean.splitlines()
+    if len(lines) > max_lines:
+        original = len(lines)
+        lines = lines[:max_lines] + [f"... [salida truncada: {original} líneas originales]"]
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+def _add_unique(items: list, values, limit: int = 500) -> list:
+    """Añade strings únicos (sin distinguir mayúsculas) y devuelve los nuevos."""
+    seen = {str(x).strip().lower() for x in items}
+    added = []
+    for value in values:
+        if value is None:
+            continue
+        value = str(value).strip()
+        if not value:
+            continue
+        key = value.lower()
+        if key in seen:
+            continue
+        items.append(value)
+        seen.add(key)
+        added.append(value)
+        if len(items) >= limit:
+            break
+    return added
+
+
+def _ad_port_info(s: dict) -> tuple[set[int], set[str]]:
+    ports: set[int] = set()
+    services: set[str] = set()
+    for p in s.get("ports", []):
+        try:
+            ports.add(int(p.get("port", 0)))
+        except (TypeError, ValueError):
+            pass
+        services.add(str(p.get("service", "")).lower())
+    return ports, services
+
+
+def _ad_indicators(s: dict) -> bool:
+    ports, services = _ad_port_info(s)
+    if ports & AD_PORTS or services & AD_SERVICES:
+        return True
+    ad = s.get("ad", {}) or {}
+    domain = str(ad.get("domain", "")).strip()
+    if domain and domain.upper() not in NON_AD_DOMAINS:
+        return True
+    return False
+
+
+def _ldap_urls(ip: str, ports: set[int], services: set[str]) -> list[str]:
+    urls: list[str] = []
+    for port, scheme in ((389, "ldap"), (3268, "ldap"), (636, "ldaps"), (3269, "ldaps")):
+        if port in ports:
+            urls.append(f"{scheme}://{ip}:{port}")
+    if not urls and (services & {"ldap", "ldaps", "ldapssl"}):
+        urls.append(f"ldap://{ip}:389")
+    return urls
+
+
+def _find_impacket_script(name: str) -> str | None:
+    candidates = [
+        f"/usr/share/doc/python3-impacket/examples/{name}",
+        f"/usr/share/impacket/examples/{name}",
+        f"/usr/lib/python3/dist-packages/impacket/examples/{name}",
+        f"/opt/impacket/examples/{name}",
+    ]
+    found = find_first_file(candidates)
+    if found:
+        return found
+    for path in glob.glob(f"/usr/share/doc/*impacket*/examples/{name}"):
+        if os.path.exists(path):
+            return path
+    return None
+
+
+def _resolve_ad_user_wordlist() -> str | None:
+    env = os.environ.get("HOPRECON_AD_USER_WORDLIST", "").strip()
+    candidates = ([env] if env else []) + AD_USER_WORDLIST_CANDIDATES
+    return find_first_file(candidates)
+
+
+def _dn_to_domain(dn: str) -> str:
+    parts = re.findall(r"(?:^|,)\s*DC=([^,]+)", dn or "", re.I)
+    return ".".join(p.strip() for p in parts).lower()
+
+
+def _domain_to_dn(domain: str) -> str:
+    parts = [p for p in (domain or "").strip(".").split(".") if p]
+    return ",".join(f"DC={p}" for p in parts)
+
+
+def _parse_ldif_entries(text: str) -> list[dict[str, list[str]]]:
+    """Parser LDIF mínimo (con continuación de líneas y valores base64)."""
+    entries: list[dict[str, list[str]]] = []
+    current: dict[str, list[str]] = {}
+    last_key: str | None = None
+    for raw in _clean(text).splitlines():
+        line = raw.rstrip()
+        if not line.strip():
+            if current:
+                entries.append(current)
+                current = {}
+            last_key = None
+            continue
+        if line.startswith("#"):
+            continue
+        if line.startswith(" ") and last_key:
+            vals = current.get(last_key)
+            if vals:
+                vals[-1] += line[1:]
+            continue
+        if ":" not in line:
+            continue
+        key, val = line.split(":", 1)
+        key = key.strip()
+        if not key or " " in key:
+            continue
+        if val.startswith(":"):
+            raw_val = val[1:].strip()
+            try:
+                val = base64.b64decode(raw_val).decode("utf-8", "replace")
+            except Exception:
+                val = raw_val
+        else:
+            val = val.strip()
+        key_l = key.lower()
+        if key_l == "dn":
+            if current:
+                entries.append(current)
+                current = {}
+            current.setdefault("dn", []).append(val)
+            last_key = "dn"
+            continue
+        current.setdefault(key_l, []).append(val)
+        last_key = key_l
+    if current:
+        entries.append(current)
+    return entries
+
+
+def _ldif_values(entry: dict, key: str) -> list[str]:
+    return [str(v).strip() for v in entry.get(key.lower(), []) if str(v).strip()]
+
+
+def _ldif_first(entry: dict, *keys: str) -> str:
+    for key in keys:
+        vals = entry.get(key.lower(), [])
+        for val in vals:
+            val = str(val).strip()
+            if val:
+                return val
+    return ""
+
+
+def _parse_nmap_script_fields(text: str, script: str) -> dict[str, list[str]]:
+    fields: dict[str, list[str]] = {}
+    in_script = False
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped.startswith("|"):
+            in_script = False
+            continue
+        content = stripped[1:]
+        if content.startswith("_"):
+            content = content[1:]
+        content = content.strip()
+        if re.match(rf"^{re.escape(script)}:\s*$", content):
+            in_script = True
+            continue
+        if in_script:
+            m = re.match(r"^([A-Za-z0-9_-]+):\s*(.*)$", content)
+            if m:
+                key = m.group(1).lower()
+                val = m.group(2).strip()
+                if val:
+                    fields.setdefault(key, []).append(val)
+    return fields
+
+
+def _ldap_rootdse(ip: str, s: dict, label: str, url: str) -> dict[str, list[str]]:
+    port = url.rsplit(":", 1)[-1]
+    raw_name = f"ad_ldap_rootdse_{port}.txt"
+    if tool_available("ldapsearch"):
+        prefix = "LDAPTLS_REQCERT=never " if url.startswith("ldaps://") else ""
+        attrs = (
+            "defaultNamingContext rootDomainNamingContext namingContexts dnsHostName "
+            "forestFunctionality domainFunctionality domainControllerFunctionality "
+            "supportedSASLMechanisms ldapServiceName serverName"
+        )
+        cmd = (
+            f"{prefix}ldapsearch -x -H {quote(url)} -s base -b \"\" "
+            f"-l 10 {quote('(objectClass=*)')} {attrs}"
+        )
+        res = run_command(cmd, timeout=20)
+        raw = _clean((res.stdout or "") + ("\n" + res.stderr if res.stderr else ""))
+        st.save_raw(ip, raw_name, _cap_text(raw, 1500))
+        st.log_command(s, label, cmd, res.returncode)
+        entries = _parse_ldif_entries(res.stdout or "")
+        for entry in entries:
+            if any(
+                k in entry
+                for k in ("defaultnamingcontext", "rootdomainnamingcontext", "namingcontexts", "dnshostname")
+            ):
+                return entry
+        for entry in entries:
+            if any(k not in ("result", "text", "dn") for k in entry):
+                return entry
+        return {}
+    if tool_available("nmap"):
+        cmd = f"nmap -Pn -p {port} --script ldap-rootdse {quote(ip)}"
+        res = run_command(cmd, timeout=30)
+        raw = _clean((res.stdout or "") + ("\n" + res.stderr if res.stderr else ""))
+        st.save_raw(ip, raw_name, _cap_text(raw, 1500))
+        st.log_command(s, label, cmd, res.returncode)
+        return _parse_nmap_script_fields(raw, "ldap-rootdse")
+    return {}
+
+
+def _ldap_search_entries(
+    ip: str,
+    s: dict,
+    label: str,
+    url: str,
+    base_dn: str,
+    filter_: str,
+    attrs: str,
+    raw_name: str,
+    size_limit: int = 200,
+    timeout: int = 25,
+) -> tuple[list[dict], object, str]:
+    prefix = "LDAPTLS_REQCERT=never " if url.startswith("ldaps://") else ""
+    cmd = (
+        f"{prefix}ldapsearch -x -H {quote(url)} -b {quote(base_dn)} -s sub "
+        f"-z {size_limit} -l 15 {quote(filter_)} {attrs}"
+    )
+    res = run_command(cmd, timeout=timeout)
+    raw = _clean((res.stdout or "") + ("\n" + res.stderr if res.stderr else ""))
+    st.save_raw(ip, raw_name, _cap_text(raw, 3000))
+    st.log_command(s, label, cmd, res.returncode)
+    entries = [
+        e for e in _parse_ldif_entries(res.stdout or "")
+        if any(k not in ("result", "text", "dn") for k in e)
+    ]
+    return entries, res, raw
+
+
+def _enumerate_ldap(ip: str, s: dict, label: str, url: str, base_dn: str, ad: dict) -> None:
+    if not url or not base_dn:
+        return
+    entries, res, _raw = _ldap_search_entries(
+        ip, s, label, url, base_dn,
+        "(objectClass=person)",
+        "sAMAccountName uid cn displayName mail userAccountControl",
+        "ad_ldap_users.txt",
+    )
+    if res.returncode != 0 and not entries:
+        ad["notes"].append("LDAP: búsqueda anónima de usuarios no permitida o fallida")
+        return
+    users = []
+    for entry in entries:
+        name = _ldif_first(entry, "sAMAccountName", "uid", "cn")
+        if name:
+            users.append(name)
+    _add_unique(ad["users"], users)
+
+    groups = []
+    g_entries, _, _ = _ldap_search_entries(
+        ip, s, label, url, base_dn,
+        "(objectClass=group)", "cn sAMAccountName",
+        "ad_ldap_groups.txt", size_limit=100,
+    )
+    for entry in g_entries:
+        name = _ldif_first(entry, "cn", "sAMAccountName")
+        if name:
+            groups.append(name)
+    _add_unique(ad["groups"], groups)
+
+    computers = []
+    c_entries, _, _ = _ldap_search_entries(
+        ip, s, label, url, base_dn,
+        "(objectClass=computer)", "cn dNSHostName operatingSystem",
+        "ad_ldap_computers.txt", size_limit=100,
+    )
+    for entry in c_entries:
+        host = _ldif_first(entry, "dNSHostName", "cn")
+        if not host:
+            continue
+        os_name = _ldif_first(entry, "operatingSystem")
+        computers.append(f"{host} ({os_name})" if os_name else host)
+    _add_unique(ad["computers"], computers)
+    ad["ldap_anonymous"] = True
+    ad["notes"].append(
+        f"LDAP anónimo: {len(users)} usuarios, {len(groups)} grupos, {len(computers)} equipos"
+    )
+
+
+def _parse_rpcclient(text: str) -> dict:
+    info = {"users": [], "groups": [], "domain": "", "sid": "", "os_version": ""}
+    for line in _clean(text).splitlines():
+        m = re.search(r"user:\[([^\]]+)\]\s+rid:\[", line, re.I)
+        if m:
+            info["users"].append(m.group(1).strip())
+            continue
+        m = re.search(r"group:\[([^\]]+)\]\s+rid:\[", line, re.I)
+        if m:
+            info["groups"].append(m.group(1).strip())
+            continue
+        m = re.match(r"^\s*Domain Name:\s*(\S+)", line, re.I)
+        if m and not info["domain"]:
+            info["domain"] = m.group(1).strip()
+        m = re.match(r"^\s*Domain Sid:\s*(\S+)", line, re.I)
+        if m and not info["sid"]:
+            info["sid"] = m.group(1).strip()
+        m = re.match(r"^\s*os version\s*:\s*(.+)$", line, re.I)
+        if m and not info["os_version"]:
+            info["os_version"] = m.group(1).strip()
+    return info
+
+
+def _run_rpcclient(ip: str, s: dict, label: str, ad: dict) -> dict:
+    info = {"users": [], "groups": [], "domain": "", "sid": "", "os_version": ""}
+    if not tool_available("rpcclient"):
+        return info
+    commands = "srvinfo; querydominfo; enumdomusers; enumdomgroups; enumdomains"
+    cmd = f"rpcclient -U '' -N {quote(ip)} -c {quote(commands)}"
+    res = run_command(cmd, timeout=40)
+    raw = _clean((res.stdout or "") + ("\n" + res.stderr if res.stderr else ""))
+    st.save_raw(ip, "ad_rpcclient.txt", _cap_text(raw, 2500))
+    st.log_command(s, label, cmd, res.returncode)
+    info = _parse_rpcclient(raw)
+    _add_unique(ad["users"], info["users"])
+    _add_unique(ad["groups"], info["groups"])
+    if info["domain"] and info["domain"].upper() not in NON_AD_DOMAINS:
+        if not ad.get("domain"):
+            ad["domain"] = info["domain"]
+        if "." not in info["domain"] and not ad.get("netbios_domain"):
+            ad["netbios_domain"] = info["domain"].upper()
+    if info["sid"] and not ad.get("domain_sid"):
+        ad["domain_sid"] = info["sid"]
+    if info["os_version"]:
+        os_info = s.setdefault("os", {})
+        if not os_info.get("name"):
+            os_info["name"] = f"Windows (SMB os version {info['os_version']})"
+            os_info["source"] = "rpcclient srvinfo"
+        details = os_info.setdefault("details", [])
+        msg = f"rpcclient srvinfo: os version {info['os_version']}"
+        if msg not in details:
+            details.append(msg)
+    return info
+
+
+def _parse_lookupsid(text: str) -> dict:
+    info = {"users": [], "groups": [], "sid": ""}
+    for line in _clean(text).splitlines():
+        m = re.search(r"Domain SID is:\s*(\S+)", line)
+        if m and not info["sid"]:
+            info["sid"] = m.group(1).strip()
+        m = re.match(r"^\s*\d+:\s*[^\\]+\\(.+?)\s+\((SidType\w+)\)", line)
+        if not m:
+            continue
+        name, kind = m.group(1).strip(), m.group(2)
+        if kind == "SidTypeUser":
+            info["users"].append(name)
+        elif kind in ("SidTypeGroup", "SidTypeAlias"):
+            info["groups"].append(name)
+    return info
+
+
+def _run_lookupsid(ip: str, s: dict, label: str, ad: dict) -> dict:
+    info = {"users": [], "groups": [], "sid": ""}
+    script = _find_impacket_script("lookupsid.py")
+    if not script:
+        return info
+    max_rid = _env_int("HOPRECON_AD_RID_MAX", 2000)
+    cmd = f"python3 {quote(script)} -no-pass {quote(ip)} {max_rid}"
+    res = run_command(cmd, timeout=70)
+    raw = _clean((res.stdout or "") + ("\n" + res.stderr if res.stderr else ""))
+    st.save_raw(ip, "ad_lookupsid.txt", _cap_text(raw, 2500))
+    st.log_command(s, label, cmd, res.returncode)
+    info = _parse_lookupsid(raw)
+    _add_unique(ad["users"], info["users"])
+    _add_unique(ad["groups"], info["groups"])
+    if info["sid"] and not ad.get("domain_sid"):
+        ad["domain_sid"] = info["sid"]
+    return info
+
+
+def _parse_enum4linux(text: str) -> dict:
+    info = {"users": [], "groups": [], "domain": "", "sid": ""}
+    for line in _clean(text).splitlines():
+        m = re.search(r"user:\[([^\]]+)\]", line, re.I)
+        if m:
+            info["users"].append(m.group(1).strip())
+        m = re.search(r"group:\[([^\]]+)\]", line, re.I)
+        if m:
+            info["groups"].append(m.group(1).strip())
+        m = re.match(r"^\s*Domain Name:\s*(\S+)", line, re.I)
+        if m and not info["domain"]:
+            info["domain"] = m.group(1).strip()
+        m = re.match(r"^\s*Domain Sid:\s*(\S+)", line, re.I)
+        if m and not info["sid"]:
+            info["sid"] = m.group(1).strip()
+    return info
+
+
+def _parse_smbclient_shares(text: str) -> list[str]:
+    shares: list[str] = []
+    in_table = False
+    for line in _clean(text).splitlines():
+        if re.match(r"^\s*Sharename\s+Type\s+Comment", line, re.I):
+            in_table = True
+            continue
+        if not in_table:
+            continue
+        if not line.strip():
+            if shares:
+                break
+            continue
+        if re.match(r"^\s*-+\s+", line):
+            continue
+        m = re.match(r"^\s*(\S+)\s+(Disk|IPC|Printer)\s*(.*)$", line, re.I)
+        if m:
+            name, typ, comment = m.group(1), m.group(2), m.group(3).strip()
+            entry = f"{name} ({typ})"
+            if comment:
+                entry += f" - {comment}"
+            if entry not in shares:
+                shares.append(entry)
+        elif shares:
+            break
+    return shares
+
+
+def _import_smb_raw(ip: str, s: dict, label: str, ad: dict, ports: set[int]) -> None:
+    raw_dir = st.target_dir(ip) / "raw"
+    for path in sorted(raw_dir.glob("enum4linux*_*.txt")):
+        try:
+            text = path.read_text(errors="replace")[:600000]
+        except OSError:
+            continue
+        info = _parse_enum4linux(text)
+        _add_unique(ad["users"], info["users"])
+        _add_unique(ad["groups"], info["groups"])
+        if info["domain"] and info["domain"].upper() not in NON_AD_DOMAINS:
+            if not ad.get("domain"):
+                ad["domain"] = info["domain"]
+            if "." not in info["domain"] and not ad.get("netbios_domain"):
+                ad["netbios_domain"] = info["domain"].upper()
+        if info["sid"] and not ad.get("domain_sid"):
+            ad["domain_sid"] = info["sid"]
+
+    smbclient_files = sorted(raw_dir.glob("smbclient_list_*.txt"))
+    if not smbclient_files and (445 in ports or 139 in ports) and tool_available("smbclient"):
+        port = 445 if 445 in ports else 139
+        cmd = f"smbclient -L {quote(ip)} -N -p {port}"
+        res = run_command(cmd, timeout=30)
+        raw = _clean((res.stdout or "") + ("\n" + res.stderr if res.stderr else ""))
+        st.save_raw(ip, f"smbclient_list_{port}.txt", _cap_text(raw, 2000))
+        st.log_command(s, label, cmd, res.returncode)
+        smbclient_files = [raw_dir / f"smbclient_list_{port}.txt"]
+    for path in smbclient_files:
+        try:
+            text = path.read_text(errors="replace")[:300000]
+        except OSError:
+            continue
+        _add_unique(ad["shares"], _parse_smbclient_shares(text))
+
+
+def _parse_asrep_usernames(lines: list[str], candidates: list[str], domain: str) -> list[str]:
+    found: list[str] = []
+    cands = sorted(set(candidates), key=len, reverse=True)
+    domain_l = (domain or "").lower()
+    for line in lines:
+        body = line.strip()
+        m = re.match(r"^\$krb5asrep\$(?:\d+\$)?([^$]+)", body)
+        token = (m.group(1) if m else body).split(":", 1)[0].strip()
+        user_part = token.split("@", 1)[0].strip()
+        matched = ""
+        token_l = token.lower()
+        for cand in cands:
+            cl = cand.lower()
+            if user_part.lower() == cl:
+                matched = cand
+                break
+            if token_l.startswith(cl):
+                rest = token_l[len(cl):]
+                if not rest or not rest[0].isalnum() or (domain_l and rest.startswith(domain_l)):
+                    matched = cand
+                    break
+        if not matched and user_part:
+            matched = user_part
+        if matched and matched not in found:
+            found.append(matched)
+    return found
+
+
+def _load_ad_candidate_users(ad: dict, limit: int) -> list[str]:
+    users: list[str] = []
+    _add_unique(users, ad.get("users", []), limit=limit)
+    env = os.environ.get("HOPRECON_AD_USER_WORDLIST", "").strip()
+    paths = [env] if env else AD_USER_WORDLIST_CANDIDATES
+    for path in paths:
+        for name in _read_wordlist(path, limit=limit):
+            name = name.split(":", 1)[0].strip()
+            if not name or " " in name or "/" in name or "\\" in name:
+                continue
+            _add_unique(users, [name], limit=limit)
+            if len(users) >= limit:
+                break
+        if env:
+            break
+    _add_unique(users, AD_BUILTIN_USERS, limit=limit)
+    return users[:limit]
+
+
+def _run_asrep(
+    ip: str, s: dict, label: str, ad: dict, domain: str,
+    ports: set[int], services: set[str],
+) -> None:
+    if not domain:
+        return
+    has_krb = 88 in ports or bool(services & {"kerberos-sec", "kerberos"})
+    if not has_krb:
+        return
+    script = _find_impacket_script("GetNPUsers.py")
+    if not script:
+        ad["notes"].append("GetNPUsers.py (impacket) no disponible; se omite AS-REP roasting")
+        return
+    limit = _env_int("HOPRECON_AD_USER_LIMIT", 200)
+    candidates = _load_ad_candidate_users(ad, limit)
+    if not candidates:
+        return
+    tmp = tempfile.NamedTemporaryFile("w", delete=False, suffix=".txt", prefix="hoprecon-ad-users-")
+    res = None
+    try:
+        for name in candidates:
+            tmp.write(name + "\n")
+        tmp.close()
+        cmd = (
+            f"python3 {quote(script)} {quote(domain + '/')} -dc-ip {quote(ip)} "
+            f"-no-pass -usersfile {quote(tmp.name)} -format hashcat"
+        )
+        res = run_command(cmd, timeout=_env_int("HOPRECON_AD_KERB_TIMEOUT", 120))
+    finally:
+        try:
+            os.unlink(tmp.name)
+        except OSError:
+            pass
+    if res is None:
+        return
+    combined = _clean((res.stdout or "") + ("\n" + res.stderr if res.stderr else ""))
+    hashes = [line.strip() for line in combined.splitlines() if line.strip().startswith("$krb5asrep$")]
+    asrep_users = _parse_asrep_usernames(hashes, candidates, domain)
+    raw = "\n".join(
+        hashes + [f"Probados {len(candidates)} usuarios; hashes AS-REP: {len(hashes)}"]
+    ) + "\n"
+    st.save_raw(ip, "ad_asrep.txt", raw)
+    st.log_command(s, label, cmd, res.returncode)
+    if hashes:
+        _add_unique(ad["asrep_users"], asrep_users or [f"hash_{i + 1}" for i in range(len(hashes))])
+        st.add_finding(
+            s, label,
+            f"AS-REP Roasting: {len(hashes)} usuario(s) sin preautenticación Kerberos",
+            detail="Usuarios: " + (", ".join(asrep_users[:60]) if asrep_users else "(ver raw/ad_asrep.txt)")
+            + "\nHashes guardados en raw/ad_asrep.txt",
+            severity="high",
+        )
+    else:
+        st.add_finding(
+            s, label,
+            f"GetNPUsers probó {len(candidates)} usuarios sin encontrar cuentas AS-REP roastables",
+            detail=(res.stderr or "").strip()[:400] if res.returncode != 0 else "",
+        )
+
+
+def enum_ad(ip: str, s: dict) -> None:
+    label = "enum_ad"
+    ad = _ad_state(s)
+    ports, services = _ad_port_info(s)
+    root_dse_ad = False
+
+    domain = str(ad.get("domain", "") or "").strip().lower()
+    base_dn = str(ad.get("base_dn", "") or "").strip()
+    if domain and domain.upper() in NON_AD_DOMAINS:
+        domain = ""
+    if not domain and base_dn:
+        domain = _dn_to_domain(base_dn)
+    if not base_dn and domain:
+        base_dn = _domain_to_dn(domain)
+
+    # 1) LDAP RootDSE (anónimo). Da dominio, base DN, hostname del DC y
+    #    confirma que el LDAP es Active Directory.
+    urls = _ldap_urls(ip, ports, services)
+    root_attrs: dict[str, list[str]] = {}
+    if urls:
+        if not (tool_available("ldapsearch") or tool_available("nmap")):
+            ad["notes"].append("Ni ldapsearch ni nmap disponibles; se omite LDAP RootDSE")
+        else:
+            for url in urls:
+                attrs = _ldap_rootdse(ip, s, label, url)
+                if attrs:
+                    root_attrs = attrs
+                    ad["ldap_url"] = url
+                    ad["ldap_anonymous"] = True
+                    _add_unique(ad["sources"], ["ldap-rootdse"])
+                    break
+    if not ad.get("ldap_url") and urls:
+        ad["ldap_url"] = urls[0]
+
+    if root_attrs:
+        root_dn = _ldif_first(root_attrs, "rootDomainNamingContext")
+        default_dn = _ldif_first(root_attrs, "defaultNamingContext")
+        if default_dn:
+            base_dn = default_dn
+        elif root_dn:
+            base_dn = root_dn
+        ldap_domain = _dn_to_domain(root_dn or default_dn)
+        if ldap_domain:
+            domain = ldap_domain
+        dns_host = _ldif_first(root_attrs, "dnsHostName")
+        if dns_host:
+            if not ad.get("dc_hostname"):
+                ad["dc_hostname"] = dns_host.split(".", 1)[0]
+            if not ad.get("fqdn"):
+                ad["fqdn"] = dns_host
+        naming_contexts = _ldif_values(root_attrs, "namingContexts")
+        if any(ctx.upper().startswith("DC=") for ctx in naming_contexts):
+            root_dse_ad = True
+        sasl = _ldif_values(root_attrs, "supportedSASLMechanisms")
+        if "GSSAPI" in sasl or "GSS-SPNEGO" in sasl:
+            root_dse_ad = True
+        if base_dn.upper().startswith("DC=") or root_dn.upper().startswith("DC="):
+            root_dse_ad = True
+        for key in ("domainFunctionality", "forestFunctionality", "domainControllerFunctionality"):
+            val = _ldif_first(root_attrs, key)
+            if val:
+                ad["notes"].append(f"LDAP {key}: {val}")
+        if domain and not ad.get("netbios_domain"):
+            ad["netbios_domain"] = domain.split(".", 1)[0].upper()
+        if domain:
+            ad["domain"] = domain
+        if base_dn:
+            ad["base_dn"] = base_dn
+
+    if base_dn:
+        ad["base_dn"] = base_dn
+    if domain:
+        ad["domain"] = domain
+    if not ad.get("base_dn") and ad.get("domain"):
+        ad["base_dn"] = _domain_to_dn(str(ad["domain"]))
+
+    # 2) Consultas LDAP anónimas de usuarios/grupos/equipos.
+    if ad.get("ldap_url") and ad.get("base_dn") and tool_available("ldapsearch"):
+        _enumerate_ldap(ip, s, label, str(ad["ldap_url"]), str(ad["base_dn"]), ad)
+    elif urls and not tool_available("ldapsearch"):
+        ad["notes"].append("ldapsearch no disponible; se omite enumeración LDAP")
+    elif urls and not ad.get("base_dn"):
+        ad["notes"].append(
+            "LDAP: no se obtuvo base DN por RootDSE (¿requiere autenticación o no responde?); "
+            "se omite la búsqueda anónima"
+        )
+
+    # 3) SMB: enum4linux/smbclient ya ejecutados + rpcclient + lookupsid.
+    has_smb = 445 in ports or 139 in ports or bool(
+        services & {"smb", "microsoft-ds", "netbios-ssn"}
+    )
+    if has_smb:
+        smb_before = (
+            len(ad["users"]), len(ad["groups"]), len(ad["shares"]),
+            bool(ad.get("domain_sid")),
+        )
+        _import_smb_raw(ip, s, label, ad, ports)
+        if tool_available("rpcclient"):
+            _run_rpcclient(ip, s, label, ad)
+        elif not ad.get("users"):
+            ad["notes"].append("rpcclient no disponible; se omite enumeración RPC/SAMR")
+        if not ad.get("users") and _find_impacket_script("lookupsid.py"):
+            _run_lookupsid(ip, s, label, ad)
+        smb_after = (
+            len(ad["users"]), len(ad["groups"]), len(ad["shares"]),
+            bool(ad.get("domain_sid")),
+        )
+        if smb_after != smb_before:
+            _add_unique(ad["sources"], ["smb"])
+
+    domain = str(ad.get("domain", "") or "").strip().lower()
+    domain_ok = bool(domain and domain.upper() not in NON_AD_DOMAINS)
+    if domain_ok and not ad.get("base_dn"):
+        ad["base_dn"] = _domain_to_dn(domain)
+
+    has_kerberos = 88 in ports or bool(services & {"kerberos-sec", "kerberos"})
+    has_ldap = bool(ports & {389, 636, 3268, 3269}) or bool(
+        services & {"ldap", "ldaps", "ldapssl"}
+    )
+    has_smb = 445 in ports or 139 in ports or bool(
+        services & {"smb", "microsoft-ds", "netbios-ssn"}
+    )
+    ad["detected"] = bool(
+        domain_ok
+        or root_dse_ad
+        or ad.get("domain_sid")
+        or (has_kerberos and (has_ldap or has_smb))
+    )
+
+    # 4) AS-REP roasting sin credenciales (GetNPUsers + lista de usuarios).
+    _run_asrep(ip, s, label, ad, domain, ports, services)
+
+    # 5) Resumen en raw y hallazgos.
+    summary_lines = [
+        f"Active Directory detectado: {'sí' if ad.get('detected') else 'no'}",
+        f"Dominio: {ad.get('domain') or '(desconocido)'}",
+        f"Dominio NetBIOS: {ad.get('netbios_domain') or '-'}",
+        f"Forest: {ad.get('forest') or '-'}",
+        f"DC/host: {ad.get('dc_hostname') or ad.get('fqdn') or '-'}",
+        f"Base DN: {ad.get('base_dn') or '-'}",
+        f"LDAP URL: {ad.get('ldap_url') or '-'}",
+        f"LDAP anónimo: {'sí' if ad.get('ldap_anonymous') else 'no'}",
+        f"Firma SMB: {ad.get('smb_signing') or '-'}",
+        f"Domain SID: {ad.get('domain_sid') or '-'}",
+        f"Usuarios ({len(ad.get('users', []))}): {', '.join(ad.get('users', [])[:80])}",
+        f"Grupos ({len(ad.get('groups', []))}): {', '.join(ad.get('groups', [])[:80])}",
+        f"Equipos ({len(ad.get('computers', []))}): {', '.join(ad.get('computers', [])[:80])}",
+        f"Recursos SMB ({len(ad.get('shares', []))}): {', '.join(ad.get('shares', [])[:80])}",
+        f"Usuarios AS-REP ({len(ad.get('asrep_users', []))}): {', '.join(ad.get('asrep_users', [])[:80])}",
+        f"Fuentes: {', '.join(ad.get('sources', []))}",
+        "Notas: " + " | ".join(ad.get("notes", [])[:20]),
+    ]
+    st.save_raw(ip, "ad_summary.txt", "\n".join(summary_lines) + "\n")
+
+    if ad.get("detected") or ad.get("domain"):
+        summary = "Active Directory detectado"
+        if ad.get("domain"):
+            summary += f": dominio {ad['domain']}"
+        if ad.get("dc_hostname") or ad.get("fqdn"):
+            summary += f", DC/host {ad.get('dc_hostname') or ad.get('fqdn')}"
+        detail = "\n".join(
+            f"{key}: {ad.get(key)}"
+            for key in ("base_dn", "ldap_url", "smb_signing", "domain_sid")
+            if ad.get(key)
+        )
+        if ad.get("ldap_anonymous"):
+            detail = (detail + "\n" if detail else "") + "LDAP anónimo: sí"
+        st.add_finding(s, label, summary, detail=detail.strip())
+    else:
+        st.add_finding(
+            s, label,
+            "No se detectan indicadores claros de Active Directory "
+            "(sin LDAP/Kerberos/dominio SMB identificado)",
+        )
+
+    if ad.get("users"):
+        st.add_finding(
+            s, label,
+            f"Usuarios AD/SMB enumerados ({len(ad['users'])}): "
+            f"{', '.join(ad['users'][:20])}",
+            detail="\n".join(ad["users"][:200]),
+        )
+    if ad.get("groups"):
+        st.add_finding(
+            s, label,
+            f"Grupos AD/SMB enumerados ({len(ad['groups'])}): "
+            f"{', '.join(ad['groups'][:20])}",
+            detail="\n".join(ad["groups"][:200]),
+        )
+    if ad.get("computers"):
+        st.add_finding(
+            s, label,
+            f"Equipos AD enumerados ({len(ad['computers'])}): "
+            f"{', '.join(ad['computers'][:15])}",
+            detail="\n".join(ad["computers"][:200]),
+        )
+    if ad.get("shares"):
+        st.add_finding(
+            s, label,
+            f"Recursos SMB visibles ({len(ad['shares'])}): "
+            f"{', '.join(ad['shares'][:10])}",
+            detail="\n".join(ad["shares"][:100]),
+        )
+    if ad.get("smb_signing"):
+        low = str(ad["smb_signing"]).lower()
+        if "not required" in low or "disabled" in low:
+            st.add_finding(
+                s, label,
+                f"SMB signing débil: {ad['smb_signing']}",
+                severity="medium",
+            )
+    if ad.get("ldap_anonymous") and (
+        ad.get("users") or ad.get("groups") or ad.get("computers")
+    ):
+        st.add_finding(
+            s, label,
+            f"LDAP permite enumeración anónima en {ad.get('ldap_url') or 'LDAP'}",
+            detail=(
+                f"Usuarios: {len(ad.get('users', []))}, grupos: {len(ad.get('groups', []))}, "
+                f"equipos: {len(ad.get('computers', []))}"
+            ),
+            severity="medium",
+        )
+
+    st.mark_done(s, label)
+
+
+# ---------------------------------------------------------------------------
 # Otros servicios
 # ---------------------------------------------------------------------------
 
@@ -1479,6 +2337,8 @@ def run(ip: str, only_service: str | None = None, only_port: int | None = None, 
         return s
 
     wanted = _service_key(only_service) if only_service else None
+    if wanted in ("ad", "ldap", "kerberos"):
+        wanted = "ad"
 
     for p in ports:
         port = p["port"]
@@ -1487,9 +2347,15 @@ def run(ip: str, only_service: str | None = None, only_port: int | None = None, 
 
         if only_port and port != only_port:
             continue
+        if wanted == "ad":
+            # Active Directory se enumera de forma conjunta al final.
+            continue
         if wanted:
             if key != wanted and not (wanted == "http" and key == "https"):
                 continue
+        if key in ("ldap", "kerberos"):
+            # Los cubre enum_ad (LDAP/Kerberos/AD), no un banner grab suelto.
+            continue
 
         if key in ("http", "https", "smb", "ftp"):
             label_prefix = f"enum_{key}:{port}"
@@ -1508,6 +2374,17 @@ def run(ip: str, only_service: str | None = None, only_port: int | None = None, 
 
         st.save(ip, s)
 
+    ad_needed = wanted == "ad" or (wanted is None and _ad_indicators(s))
+    if only_port and wanted is None and only_port not in AD_PORTS:
+        ad_needed = False
+    if ad_needed:
+        if not force and "enum_ad" in s.get("services_done", []):
+            print("[enum] enum_ad ya hecho, salto")
+        else:
+            print("[enum] enumeración Active Directory (LDAP/Kerberos/SMB)...")
+            enum_ad(ip, s)
+            st.save(ip, s)
+
     print(f"[enum] hecho. Estado actualizado en {st.target_dir(ip) / 'state.json'}")
     return s
 
@@ -1515,7 +2392,10 @@ def run(ip: str, only_service: str | None = None, only_port: int | None = None, 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("ip", help="IP objetivo")
-    parser.add_argument("--service", help="enumerar solo este servicio (http, https, smb, ftp...)")
+    parser.add_argument(
+        "--service",
+        help="enumerar solo este servicio (http, https, smb, ftp, ad; ldap/kerberos equivalen a ad)",
+    )
     parser.add_argument("--port", type=int, help="enumerar solo este puerto")
     parser.add_argument("--force", action="store_true", help="repite la enumeración aunque ya estuviera marcada como hecha")
     parser.add_argument("--domain", help="dominio base para vhosts/subdominios (equivale a HOPRECON_DOMAIN)")

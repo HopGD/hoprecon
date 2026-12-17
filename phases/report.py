@@ -33,11 +33,22 @@ def build(ip: str) -> Path:
     s = st.load(ip)
     lines = []
 
+    os_info = s.get("os", {}) or {}
+    ad = s.get("ad", {}) or {}
+
     lines.append(f"# Informe - {ip}")
     lines.append("")
     lines.append(f"- Creado: {s['created_at']}")
     lines.append(f"- Última actualización: {s['updated_at']}")
     lines.append(f"- Fases completadas: {', '.join(s['services_done']) or 'ninguna'}")
+    lines.append(f"- Sistema operativo: {os_info.get('name') or 'no detectado'}")
+    if ad.get("detected") or ad.get("domain"):
+        ad_line = ad.get("domain") or "detectado (dominio desconocido)"
+        if ad.get("dc_hostname") or ad.get("fqdn"):
+            ad_line += f" (DC/host: {ad.get('dc_hostname') or ad.get('fqdn')})"
+        lines.append(f"- Active Directory: {ad_line}")
+    else:
+        lines.append("- Active Directory: sin indicadores claros")
     lines.append("")
 
     lines.append("## Puertos y servicios")
@@ -50,6 +61,74 @@ def build(ip: str) -> Path:
             lines.append(f"| {p['port']} | {p['proto']} | {service} | {banner} |")
     else:
         lines.append("_Sin puertos registrados todavía._")
+    lines.append("")
+
+    lines.append("## Sistema operativo")
+    if os_info.get("name"):
+        lines.append(f"- **Nombre:** {os_info.get('name')}")
+        if os_info.get("source"):
+            lines.append(f"- **Fuente:** {os_info.get('source')}")
+        if os_info.get("cpe"):
+            lines.append(f"- **CPE:** {', '.join(str(c) for c in os_info.get('cpe', []))}")
+        if os_info.get("hostname"):
+            lines.append(f"- **Hostname:** {os_info.get('hostname')}")
+        if os_info.get("domain"):
+            lines.append(f"- **Dominio:** {os_info.get('domain')}")
+        if os_info.get("details"):
+            lines.append("- **Evidencias:**")
+            lines.append("  ```")
+            for d in os_info.get("details", [])[:10]:
+                lines.append(f"  {d}")
+            lines.append("  ```")
+    else:
+        lines.append("_Sistema operativo no identificado por nmap -sV/-sC._")
+        lines.append("")
+        lines.append("Opcional: exporta `HOPRECON_OS_DETECT=1` para intentar `nmap -O --osscan-limit`.")
+    lines.append("")
+
+    lines.append("## Active Directory")
+    if ad.get("detected") or ad.get("domain") or any(
+        ad.get(k) for k in ("users", "groups", "computers", "shares", "asrep_users")
+    ):
+        for label_txt, key in (
+            ("Dominio", "domain"),
+            ("Dominio NetBIOS", "netbios_domain"),
+            ("Forest", "forest"),
+            ("DC / host", "dc_hostname"),
+            ("FQDN", "fqdn"),
+            ("Base DN", "base_dn"),
+            ("LDAP", "ldap_url"),
+            ("Domain SID", "domain_sid"),
+            ("Firma SMB", "smb_signing"),
+        ):
+            if ad.get(key):
+                lines.append(f"- **{label_txt}:** {ad.get(key)}")
+        if ad.get("ldap_anonymous"):
+            lines.append("- **LDAP anónimo:** sí")
+        if ad.get("asrep_users"):
+            lines.append(
+                f"- **AS-REP roastables ({len(ad['asrep_users'])}):** "
+                + ", ".join(str(u) for u in ad["asrep_users"][:100])
+            )
+        for title, key in (
+            ("Usuarios", "users"),
+            ("Grupos", "groups"),
+            ("Equipos", "computers"),
+            ("Recursos SMB", "shares"),
+        ):
+            items = ad.get(key, []) or []
+            if items:
+                lines.append(f"- **{title} ({len(items)}):**")
+                for item in items[:200]:
+                    lines.append(f"  - {item}")
+                if len(items) > 200:
+                    lines.append(f"  - _... y {len(items) - 200} más_")
+        if ad.get("notes"):
+            lines.append("- **Notas:**")
+            for note in ad.get("notes", [])[:20]:
+                lines.append(f"  - {note}")
+    else:
+        lines.append("_Sin indicadores de Active Directory (LDAP/Kerberos/dominio SMB)._")
     lines.append("")
 
     lines.append("## Vhosts / subdominios")

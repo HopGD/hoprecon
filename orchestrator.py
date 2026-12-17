@@ -20,9 +20,11 @@ cualquier directorio sin mezclar todos los targets en una única carpeta.
 Puedes cambiar la raíz de salida con HOPRECON_TARGETS_DIR=/ruta/a/targets.
 
 Flujo por cada objetivo:
-  1. recon.py           -> nmap fast + full
+  1. recon.py           -> nmap fast + full (incluye OS de -sV/-sC y datos SMB/LDAP)
   2. enum.py             -> enumeración determinista por servicio (reglas fijas,
-                            no hace falta LLM: puerto 80 -> http, 445 -> smb, etc.)
+                            no hace falta LLM: puerto 80 -> http, 445 -> smb, etc.).
+                            Si detecta indicadores AD (LDAP/Kerberos/dominio SMB)
+                            ejecuta enum_ad (LDAP, SMB/RPC, AS-REP...).
   3. exploit_assist.py --search -> candidatos públicos (searchsploit/msf search)
   4. analyst.py          -> le pregunta a tu Ollama qué tocaría después;
                             si dice "manual_review" o algo que ya no entendemos,
@@ -122,7 +124,7 @@ def pipeline_fixed(
     print(f"\n=== {ip}: fase 1/5 recon ===")
     recon.run(ip)
 
-    print(f"\n=== {ip}: fase 2/5 enum (servicios + contenido web + dirs/vhosts) ===")
+    print(f"\n=== {ip}: fase 2/5 enum (servicios + web + dirs/vhosts + AD si aplica) ===")
     enum_phase.run(ip, force=force_enum)
 
     print(f"\n=== {ip}: fase 3/5 exploit_search ===")
