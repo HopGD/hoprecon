@@ -62,7 +62,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urljoin, urlparse
 
-from lib import proxy, state as st
+from lib import loot, proxy, secrets, state as st
 from lib.exec_cmd import find_first_file, quote, run_command, tool_available
 
 WORDLIST_CANDIDATES = [
@@ -2150,6 +2150,39 @@ def _parse_smbclient_shares(text: str) -> list[str]:
     return shares
 
 
+def _disk_share_names(text: str, include_admin: bool = False) -> list[str]:
+    """Nombres de recursos tipo Disk de `smbclient -L`, sin IPC$/printers.
+
+    Por defecto excluye los shares admin (`C$`, `ADMIN$`...) porque suelen
+    ser el disco entero: descargarlos recursivamente no tiene sentido para
+    un barrido de credenciales y puede tardar para siempre/llenar el disco.
+    """
+    names: list[str] = []
+    in_table = False
+    for line in _clean(text).splitlines():
+        if re.match(r"^\s*Sharename\s+Type\s+Comment", line, re.I):
+            in_table = True
+            continue
+        if not in_table:
+            continue
+        if not line.strip():
+            if names:
+                break
+            continue
+        if re.match(r"^\s*-+\s+", line):
+            continue
+        m = re.match(r"^\s*(\S+)\s+Disk\b", line, re.I)
+        if m:
+            name = m.group(1)
+            if not include_admin and name.endswith("$"):
+                continue
+            if name not in names:
+                names.append(name)
+        elif names:
+            break
+    return names
+
+
 def _import_smb_raw(ip: str, s: dict, label: str, ad: dict, ports: set[int]) -> None:
     raw_dir = st.target_dir(ip) / "raw"
     for path in sorted(raw_dir.glob("enum4linux*_*.txt")):
@@ -2585,10 +2618,217 @@ def enum_smb(ip: str, port: int, s: dict) -> None:
                 "smbclient -L ejecutado, revisa raw/smbclient_list_{}.txt".format(port),
                 detail=(res2.stdout or res2.stderr).strip()[:1000],
             )
+
+        shares = _disk_share_names(res2.stdout + res2.stderr)
+        if shares:
+            _download_smb_shares(ip, port, s, label, shares)
     else:
         _note_missing(s, label, "smbclient", "el listado de recursos SMB")
 
     st.mark_done(s, label)
+
+
+def _dir_size(path: Path) -> int:
+    total = 0
+    for p in path.rglob("*"):
+        if p.is_file():
+            try:
+                total += p.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def _download_smb_shares(ip: str, port: int, s: dict, label: str, shares: list[str]) -> None:
+    """
+    Intenta descargar (sin credenciales) cada recurso Disk no-admin con
+    `smbclient -N ... recurse;mget *`, acotado por nº de shares/tiempo, y
+    pasa lo descargado por el escáner de secretos. Un share que requiera
+    autenticación simplemente falla rápido (smbclient devuelve error de
+    acceso) y se anota sin más.
+
+    A diferencia de FTP, `smbclient mget` no tiene forma nativa de topar
+    bytes por fichero antes de bajarlo (no hay equivalente a comprobar
+    `ftp.size()` primero). Por eso, tras cada share, medimos lo ya bajado
+    en disco y si se dispara muy por encima del presupuesto normal,
+    dejamos de procesar shares siguientes (no podemos deshacer lo ya
+    bajado del share actual, pero sí evitar que un segundo/tercer share
+    igual de grande siga llenando el disco).
+    """
+    max_shares = _env_int("HOPRECON_SMB_MAX_SHARES", 10)
+    timeout = _env_int("HOPRECON_SMB_SHARE_TIMEOUT", 90)
+    # Margen de tolerancia sobre MAX_TOTAL_BYTES: un único mget ya puede
+    # haberse pasado del presupuesto antes de que podamos medirlo, así que
+    # el corte real ocurre "un share tarde"; el margen es solo para no
+    # cortar agresivamente por unos pocos bytes de más.
+    hard_cap = _env_int("HOPRECON_LOOT_MAX_BYTES", loot.MAX_TOTAL_BYTES) * 3
+    dest_root = loot.loot_dir(ip, f"smb_{port}")
+    all_downloaded: list[Path] = []
+    budget = loot.DownloadBudget(
+        max_files=_env_int("HOPRECON_LOOT_MAX_FILES", loot.MAX_FILES),
+        max_total_bytes=_env_int("HOPRECON_LOOT_MAX_BYTES", loot.MAX_TOTAL_BYTES),
+    )
+
+    for share in shares[:max_shares]:
+        if _dir_size(dest_root) > hard_cap:
+            st.add_finding(
+                s, label,
+                f"Descarga SMB detenida: se superó el límite de tamaño ({hard_cap} bytes) "
+                f"antes de llegar al share '{share}'; quedan shares sin procesar",
+                severity="medium",
+            )
+            break
+        share_dest = dest_root / share
+        share_dest.mkdir(parents=True, exist_ok=True)
+        cmd = (
+            f"smbclient {quote('//' + ip + '/' + share)} -N "
+            f"-c {quote('recurse ON;prompt OFF;mget *')}"
+        )
+        res = run_command(f"cd {quote(str(share_dest))} && {cmd}", timeout=timeout)
+        st.save_raw(ip, f"smbclient_mget_{port}_{share}.txt", res.stdout + res.stderr)
+        st.log_command(s, f"{label}:{share}", cmd, res.returncode)
+
+        downloaded = [p for p in share_dest.rglob("*") if p.is_file()]
+        if downloaded:
+            all_downloaded.extend(downloaded)
+        elif "NT_STATUS_ACCESS_DENIED" in (res.stdout + res.stderr):
+            st.add_finding(s, label, f"Share '{share}': acceso anónimo denegado")
+
+    if all_downloaded:
+        extracted = loot.extract_archives_in(dest_root, budget=budget)
+        st.add_finding(
+            s, label,
+            f"{len(all_downloaded)} fichero(s) descargados de shares SMB sin credenciales"
+            + (f", {len(extracted)} extraído(s) de archivos comprimidos" if extracted else ""),
+            detail="\n".join(str(p.relative_to(dest_root)) for p in all_downloaded[:100]),
+            severity="high",
+        )
+        hits = secrets.scan_tree(dest_root, source_prefix=f"smb://{ip}:{port}/")
+        _record_secret_hits(s, ip, label, hits)
+        _record_candidate_usernames(s, dest_root)
+
+
+def _record_secret_hits(s: dict, ip: str, label: str, hits: list) -> None:
+    """
+    Vuelca los SecretHit encontrados (lib/secrets.py) en el state: un
+    finding por severidad agregada y una entrada en credentials por cada
+    hallazgo que lleve un valor aislado (password/key concretos), para que
+    report.py y una futura fase de "reutilización de credenciales" puedan
+    recogerlos sin volver a grepear nada.
+    """
+    hits = secrets.dedupe(hits)
+    if not hits:
+        return
+    by_sev: dict = {"critical": 0, "high": 0, "medium": 0}
+    for h in hits:
+        by_sev[h.severity] = by_sev.get(h.severity, 0) + 1
+        if h.value:
+            cred = {
+                "service": label,
+                "user": "",
+                "secret": h.value,
+                "source": f"{h.source}:{h.line_no} ({h.pattern})",
+            }
+            if cred not in s["credentials"]:
+                s["credentials"].append(cred)
+    summary = ", ".join(f"{n} {sev}" for sev, n in by_sev.items() if n)
+    detail_lines = [f"[{h.severity}] {h.pattern} @ {h.source}:{h.line_no}: {h.context}" for h in hits[:50]]
+    st.add_finding(
+        s, label,
+        f"Posibles credenciales/secretos en ficheros descargados ({summary})",
+        detail="\n".join(detail_lines),
+        severity="critical" if by_sev.get("critical") else "high",
+    )
+
+
+def _record_candidate_usernames(s: dict, root: Path) -> None:
+    """
+    Guarda en state["candidate_usernames"] los usuarios "con pinta de
+    cuenta real" vistos en ficheros descargados (passwd/shadow). No son
+    secretos por sí mismos, pero la fase de acceso (phases/access.py) los
+    usa para emparejar con contraseñas sin usuario conocido.
+    """
+    users = secrets.scan_tree_usernames(root)
+    if not users:
+        return
+    existing = s.setdefault("candidate_usernames", [])
+    for u in users:
+        if u not in existing:
+            existing.append(u)
+
+
+def _ftp_walk(ftp: "ftplib.FTP", dest: Path, budget: "loot.DownloadBudget", max_depth: int = 4) -> list[Path]:
+    """
+    Descarga recursivamente el árbol FTP actual dentro de `dest`, acotado
+    por `budget` (nº de ficheros / bytes totales) y `max_depth`. No sigue
+    symlinks ni asume un formato de LIST concreto: distingue directorio de
+    fichero intentando `cwd()` sobre cada entrada (funciona igual en
+    servidores Unix y Windows/IIS, al contrario que parsear el texto de
+    LIST a mano).
+    """
+    downloaded: list[Path] = []
+    if max_depth <= 0 or not budget.allow():
+        return downloaded
+    try:
+        names = ftp.nlst()
+    except Exception:
+        return downloaded
+
+    for name in names:
+        if name in (".", ".."):
+            continue
+        # `name` es lo que viene de nlst() y se usa TAL CUAL para los
+        # comandos FTP (cwd/RETR necesitan la ruta que entiende el
+        # servidor). Para la ruta LOCAL en disco, en cambio, nunca hay que
+        # usar `name` directamente: algunos servidores devuelven rutas
+        # absolutas o con "../" en nlst, y `dest / name` con pathlib
+        # DESCARTA `dest` por completo si `name` es absoluto (ej.
+        # "/etc/passwd"), escribiendo fuera del directorio de loot. Usamos
+        # solo el último componente (basename) para el disco.
+        safe_name = Path(name).name
+        if not safe_name or safe_name in (".", ".."):
+            continue
+        if not budget.allow():
+            break
+        cwd_before = ftp.pwd()
+        is_dir = False
+        try:
+            ftp.cwd(name)
+            is_dir = True
+            ftp.cwd(cwd_before)
+        except Exception:
+            is_dir = False
+
+        if is_dir:
+            sub_dest = dest / safe_name
+            sub_dest.mkdir(parents=True, exist_ok=True)
+            try:
+                ftp.cwd(name)
+                downloaded.extend(_ftp_walk(ftp, sub_dest, budget, max_depth - 1))
+            finally:
+                ftp.cwd(cwd_before)
+            continue
+
+        try:
+            size = ftp.size(name) or 0
+        except Exception:
+            size = 0
+        if size and size > loot.MAX_FILE_BYTES:
+            continue
+        if not budget.allow(size):
+            break
+        local_path = dest / safe_name
+        try:
+            with local_path.open("wb") as fh:
+                ftp.retrbinary(f"RETR {name}", fh.write, blocksize=65536)
+        except Exception:
+            local_path.unlink(missing_ok=True)
+            continue
+        actual_size = local_path.stat().st_size if local_path.exists() else 0
+        budget.record(actual_size)
+        downloaded.append(local_path)
+
+    return downloaded
 
 
 def enum_ftp(ip: str, port: int, s: dict) -> None:
@@ -2596,6 +2836,7 @@ def enum_ftp(ip: str, port: int, s: dict) -> None:
     welcome = ""
     details = ""
     ok = False
+    downloaded: list[Path] = []
     try:
         ftp = ftplib.FTP()
         ftp.connect(ip, port, timeout=10)
@@ -2607,6 +2848,17 @@ def enum_ftp(ip: str, port: int, s: dict) -> None:
             details = "Archivos:\n" + "\n".join(listing[:100])
         except Exception as e:
             details = f"Login OK pero no se pudo listar: {e}"
+
+        if ok:
+            dest = loot.loot_dir(ip, f"ftp_{port}")
+            budget = loot.DownloadBudget(
+                max_files=_env_int("HOPRECON_LOOT_MAX_FILES", loot.MAX_FILES),
+                max_total_bytes=_env_int("HOPRECON_LOOT_MAX_BYTES", loot.MAX_TOTAL_BYTES),
+            )
+            try:
+                downloaded = _ftp_walk(ftp, dest, budget)
+            except Exception as e:
+                details += f"\nDescarga incompleta: {e}"
         ftp.quit()
     except Exception as e:
         details = f"Error: {e}"
@@ -2617,6 +2869,20 @@ def enum_ftp(ip: str, port: int, s: dict) -> None:
         st.add_finding(s, label, "FTP permite login anónimo", detail=details, severity="high")
     else:
         st.add_finding(s, label, f"FTP en {port}: login anónimo no exitoso", detail=details)
+
+    if downloaded:
+        dest = loot.loot_dir(ip, f"ftp_{port}")
+        extracted = loot.extract_archives_in(dest, budget=budget)
+        st.add_finding(
+            s, label,
+            f"{len(downloaded)} fichero(s) descargados por FTP anónimo"
+            + (f", {len(extracted)} extraído(s) de archivos comprimidos" if extracted else ""),
+            detail="\n".join(str(p.relative_to(dest)) for p in downloaded[:100]),
+        )
+        hits = secrets.scan_tree(dest, source_prefix=f"ftp://{ip}:{port}/")
+        _record_secret_hits(s, ip, label, hits)
+        _record_candidate_usernames(s, dest)
+
     st.mark_done(s, label)
 
 

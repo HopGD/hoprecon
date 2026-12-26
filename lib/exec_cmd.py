@@ -45,17 +45,28 @@ def tool_available(name: str) -> bool:
     return shutil.which(name) is not None
 
 
-def run_command(command: str, timeout: int | None = None) -> CmdResult:
+def run_command(command: str, timeout: int | None = None, env: dict | None = None) -> CmdResult:
     """
     Ejecuta `command` (una línea de shell) en el entorno actual usando
     bash -c para poder usar pipes, redirecciones y herestrings tal cual.
+
+    `env`, si se pasa, se fusiona sobre el entorno actual (no lo reemplaza).
+    Está pensado para pasar secretos (ej. SSHPASS, PASSWD de smbclient) sin
+    que aparezcan en la línea de comando ni en `ps aux`: la propia cadena
+    `command` nunca debería llevar la contraseña incrustada si vas a
+    pasarla por aquí.
     """
+    run_env = None
+    if env:
+        run_env = dict(os.environ)
+        run_env.update(env)
     try:
         proc = subprocess.run(
             ["bash", "-c", command],
             capture_output=True,
             text=True,
             timeout=timeout,
+            env=run_env,
         )
         return CmdResult(command, proc.returncode, proc.stdout, proc.stderr)
     except subprocess.TimeoutExpired as e:

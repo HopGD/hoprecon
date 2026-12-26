@@ -118,11 +118,14 @@ def _default_state(target: str) -> dict:
         "services_done": [],  # fases de enumeración ya ejecutadas, ej. ["recon_fast","recon_full","enum_http:80"]
         "findings": [],       # [{"phase":..., "summary":..., "detail":..., "severity":...}]
         "credentials": [],    # [{"service":..., "user":..., "secret":..., "source":...}]
+        "candidate_usernames": [],  # usuarios "con pinta de cuenta real" vistos en ficheros descargados
         "exploit_candidates": [],  # sugerencias de searchsploit/msf, nunca exploit code
         "vhosts": [],         # vhosts/subdominios encontrados por Host header o DNS
         "web_paths": [],      # directorios/ficheros encontrados en cualquier vhost
         "os": _default_os(),  # sistema operativo inferido de nmap -sV/-sC (sin escaneo extra)
         "ad": _default_ad(),  # información de Active Directory (dominio, LDAP, SMB, AS-REP...)
+        "environment": {"tags": [], "primary": "", "notes": []},  # clasificación determinista (phases/classify.py)
+        "access": [],         # [{"service","port","user","secret_source","method","result","evidence","ts"}]
         "analyst_log": [],    # histórico de decisiones del analista (LLM)
         "history": [],        # log cronológico de comandos ejecutados
     }
@@ -146,6 +149,11 @@ def load(target: str) -> dict:
         else:
             for key, value in defaults["ad"].items():
                 state["ad"].setdefault(key, value)
+        if not isinstance(state.get("environment"), dict):
+            state["environment"] = defaults["environment"]
+        else:
+            for key, value in defaults["environment"].items():
+                state["environment"].setdefault(key, value)
         return state
     return _default_state(target)
 
