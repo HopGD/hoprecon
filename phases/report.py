@@ -173,6 +173,19 @@ def build(ip: str) -> Path:
         lines.append(f"- Active Directory: {ad_line}")
     else:
         lines.append("- Active Directory: sin indicadores claros")
+    env = s.get("environment", {}) or {}
+    if env.get("primary"):
+        lines.append(f"- Entorno detectado: **{env['primary']}** (tags: {', '.join(env.get('tags', []))})")
+    lines.append("")
+
+    lines.append("## Entorno detectado")
+    if env.get("tags"):
+        lines.append(f"- **Clasificación principal:** `{env.get('primary')}`")
+        lines.append(f"- **Todas las etiquetas:** {', '.join(f'`{t}`' for t in env.get('tags', []))}")
+        for n in env.get("notes", []):
+            lines.append(f"- {n}")
+    else:
+        lines.append("_Sin clasificar todavía (lanza `phases/classify.py <ip>`)._")
     lines.append("")
 
     lines.append("## Puertos y servicios")
@@ -291,6 +304,53 @@ def build(ip: str) -> Path:
 
     lines.append("## Análisis web y siguiente fuzzing")
     lines.extend(_web_analysis_lines(s))
+    lines.append("")
+
+    lines.append("## Credenciales / secretos encontrados")
+    if s.get("credentials"):
+        lines.append(
+            "_Detectados automáticamente en ficheros descargados (FTP/SMB anónimo, "
+            "backups extraídos, etc.). No se han probado contra ningún servicio: "
+            "revísalos y decide tú dónde reutilizarlos._"
+        )
+        lines.append("")
+        lines.append("| Servicio | Secreto | Origen |")
+        lines.append("|---|---|---|")
+        for c in s["credentials"]:
+            secret = (c.get("secret") or "").replace("|", "\\|")
+            source = (c.get("source") or "").replace("|", "\\|")
+            lines.append(f"| {c.get('service','')} | `{secret}` | {source} |")
+    else:
+        lines.append(
+            "_Ninguno todavía. Si hay FTP/SMB anónimo o un backup descargado, "
+            "revisa `loot/` y relanza enum con `--force-enum` tras instalar las "
+            "herramientas que falten._"
+        )
+    lines.append("")
+
+    lines.append("## Accesos confirmados")
+    access = s.get("access", []) or []
+    successes = [a for a in access if a.get("result") == "success"]
+    if successes:
+        lines.append(
+            "_Reutilización de credenciales ya descubiertas (phases/access.py). "
+            "No se ha ejecutado nada más allá de confirmar el login: el siguiente "
+            "paso (leer flags, escalar, etc.) es manual._"
+        )
+        lines.append("")
+        lines.append("| Método | Objetivo | Usuario | Secreto | Evidencia |")
+        lines.append("|---|---|---|---|---|")
+        for a in successes:
+            secret = (a.get("secret") or "").replace("|", "\\|")
+            evidence = (a.get("evidence") or "").replace("|", "\\|").replace("\n", " ")
+            lines.append(
+                f"| {a.get('method','')} | {ip}:{a.get('port','')} | {a.get('user','')} "
+                f"| `{secret}` | {evidence} |"
+            )
+    elif access:
+        lines.append(f"_{len(access)} intento(s) de reutilización de credenciales, ninguno exitoso._")
+    else:
+        lines.append("_Sin intentos todavía (`phases/access.py <ip>`, o automático si hay credenciales conocidas)._")
     lines.append("")
 
     lines.append("## Hallazgos")

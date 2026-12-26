@@ -59,7 +59,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from phases import recon, enum as enum_phase, exploit_assist, report
+from phases import access as access_phase, classify, recon, enum as enum_phase, exploit_assist, report
 import analyst as analyst_mod
 from lib import proxy, state as st
 
@@ -128,17 +128,27 @@ def pipeline_fixed(
     force_enum: bool = False,
     no_llm: bool = False,
     users_file: str | None = None,
+    no_access: bool = False,
 ) -> None:
-    print(f"\n=== {ip}: fase 1/5 recon ===")
+    print(f"\n=== {ip}: fase 1/7 recon ===")
     recon.run(ip)
 
-    print(f"\n=== {ip}: fase 2/5 enum (servicios + web + dirs/vhosts + AD si aplica) ===")
+    print(f"\n=== {ip}: fase 2/7 enum (servicios + web + dirs/vhosts + AD si aplica) ===")
     enum_phase.run(ip, force=force_enum, users_file=users_file)
 
-    print(f"\n=== {ip}: fase 3/5 exploit_search ===")
+    print(f"\n=== {ip}: fase 3/7 classify (entorno + plan determinista, sin LLM) ===")
+    classify.run(ip)
+
+    print(f"\n=== {ip}: fase 4/7 access (reutilización de credenciales ya descubiertas) ===")
+    if no_access:
+        print("[orchestrator] fase access omitida (--no-access)")
+    else:
+        access_phase.run(ip)
+
+    print(f"\n=== {ip}: fase 5/7 exploit_search ===")
     exploit_assist.search_candidates(ip)
 
-    print(f"\n=== {ip}: fase 4/5 analyst ===")
+    print(f"\n=== {ip}: fase 6/7 analyst ===")
     if no_llm:
         rec = {
             "siguiente_fase": "manual_review",
@@ -149,11 +159,17 @@ def pipeline_fixed(
         rec = analyst_mod.analyze(ip, model)
         print(f"[orchestrator] el analista recomienda: {rec['siguiente_fase']} - {rec['detalle']}")
 
-    print(f"\n=== {ip}: fase 5/5 report ===")
+    print(f"\n=== {ip}: fase 7/7 report ===")
     report.build(ip)
 
     out = st.target_dir(ip) / "report.md"
     print(f"\n[orchestrator] listo. Revisa {out}")
+    s = st.load(ip)
+    if any(a.get("result") == "success" for a in s.get("access", [])):
+        print(
+            "[orchestrator] ¡acceso confirmado con credenciales reutilizadas! "
+            "Revisa la sección 'Accesos confirmados' del report antes de seguir."
+        )
     if no_llm:
         print(
             "[orchestrator] pipeline completado sin analista (--no-llm): "
@@ -173,68 +189,92 @@ def pipeline_auto(
     force_enum: bool = False,
     no_llm: bool = False,
     users_file: str | None = None,
+    no_access: bool = False,
 ) -> None:
     """
-    Igual que pipeline_fixed pero, tras el primer paso, sigue preguntando
-    al analista y ejecutando lo que recomiende (recon/enum/exploit_search)
-    hasta que diga manual_review/report o se acabe el límite de iteraciones.
-    No ejecuta nunca exploits por su cuenta: eso siempre lo decides tú con
-    exploit_assist.py --run-msf.
-    """
-    if no_llm:
-        pipeline_fixed(
-            ip, model, force_enum=force_enum, no_llm=True, users_file=users_file
-        )
-        return
+    Tras el recon inicial, en cada iteración:
+      1. classify.run() reclasifica el entorno y recalcula el plan
+         determinista (sin LLM) a partir de TODO lo acumulado en state.json.
+      2. Si hay LLM (sin --no-llm), también se le pregunta al analista;
+         su recomendación se imprime como narrativa/contexto, pero quien
+         decide la acción a ejecutar es el plan determinista de classify.py
+         (así --auto funciona igual de bien con o sin Ollama levantado).
+      3. Se ejecuta el primer paso del plan que no se haya ejecutado ya.
 
+    Se para en cuanto el plan dice 'report'/'manual_review', repite una
+    acción ya hecha, o se agota MAX_AUTO_ITERATIONS. Nunca ejecuta un
+    exploit por su cuenta: la única acción "ofensiva" que este bucle puede
+    tomar es access_attempt (reutilizar credenciales YA descubiertas,
+    phases/access.py); lanzar un módulo de Metasploit siempre lo decides
+    tú con exploit_assist.py --run-msf.
+    """
     print(f"\n=== {ip}: recon inicial ===")
     recon.run(ip)
 
-    seen_actions: set[str] = {"recon"}
+    seen: set[str] = set()
 
     for i in range(MAX_AUTO_ITERATIONS):
-        print(f"\n=== {ip}: iteración auto {i+1}/{MAX_AUTO_ITERATIONS} - preguntando al analista ===")
-        rec = analyst_mod.analyze(ip, model)
-        fase = rec["siguiente_fase"]
-        print(f"[orchestrator] analista recomienda: {fase} ({rec['detalle']})")
+        print(f"\n=== {ip}: iteración auto {i+1}/{MAX_AUTO_ITERATIONS} ===")
+        classified = classify.run(ip)
+        steps = classified["plan"]
 
-        if fase in ("report", "manual_review"):
-            print(f"[orchestrator] el analista pide '{fase}', paro el bucle automático aquí.")
+        if not no_llm:
+            rec = analyst_mod.analyze(ip, model)
+            print(f"[orchestrator] analista (narrativa): {rec['siguiente_fase']} - {rec['detalle']}")
+
+        if not steps:
+            print("[orchestrator] el plan determinista no tiene más pasos pendientes, paro el bucle.")
             break
 
-        if fase in ("recon_fast", "recon_full"):
-            action = "recon"
-        elif fase.startswith("enum_"):
-            action = fase
-        elif fase == "exploit_search":
-            action = "exploit_search"
-        else:
-            print("[orchestrator] recomendación no reconocida, paro el bucle automático.")
+        step = steps[0]
+        action = step["action"]
+        detail = step.get("detail") or action
+
+        if action in ("report", "manual_review"):
+            print(f"[orchestrator] plan pide '{action}' ({step['reason']}), paro el bucle automático aquí.")
             break
 
-        if action in seen_actions:
+        dedupe_key = detail if action.startswith("enum_") else action
+        if dedupe_key in seen:
             print(
-                f"[orchestrator] el analista recomienda '{fase}', que ya se ejecutó; "
+                f"[orchestrator] el plan recomienda '{action}' ({detail}), que ya se ejecutó en esta sesión; "
                 "paro el bucle automático para evitar repetir trabajo."
             )
             break
-        seen_actions.add(action)
+        seen.add(dedupe_key)
+
+        print(f"[orchestrator] ejecutando: {action} - {step['reason']}")
 
         if action == "recon":
+            # Defensivo: en pipeline_auto el recon inicial ya se lanzó antes
+            # del bucle, así que classify.plan() normalmente no vuelve a
+            # pedir esto. Se deja por si el plan se invoca de otra forma.
             recon.run(ip)
         elif action.startswith("enum_"):
             service = action[len("enum_"):]
             if service == "generic":
                 service = None
-            enum_phase.run(
-                ip, only_service=service, force=force_enum, users_file=users_file
-            )
+            enum_phase.run(ip, only_service=service, force=force_enum, users_file=users_file)
+        elif action == "access_attempt":
+            if no_access:
+                print("[orchestrator] plan recomienda access_attempt, pero --no-access está activo; se omite")
+            else:
+                access_phase.run(ip)
         elif action == "exploit_search":
             exploit_assist.search_candidates(ip)
+        else:
+            print(f"[orchestrator] acción '{action}' no reconocida, paro el bucle automático.")
+            break
 
     report.build(ip)
     out = st.target_dir(ip) / "report.md"
     print(f"\n[orchestrator] listo. Revisa {out}")
+    s = st.load(ip)
+    if any(a.get("result") == "success" for a in s.get("access", [])):
+        print(
+            "[orchestrator] ¡acceso confirmado con credenciales reutilizadas! "
+            "Revisa la sección 'Accesos confirmados' del report antes de seguir."
+        )
 
 
 def main() -> None:
@@ -254,6 +294,10 @@ def main() -> None:
     parser.add_argument("--force-enum", action="store_true", help="repite la enumeración aunque ya estuviera hecha (útil para rehacer un target)")
     parser.add_argument("--model", default=None, help="modelo de Ollama a usar (por defecto el configurado en lib/ollama_client.py)")
     parser.add_argument("--no-llm", action="store_true", help="no llama a Ollama; hace recon/enum/exploit_search/report y para")
+    parser.add_argument(
+        "--no-access", action="store_true",
+        help="no intenta reutilizar credenciales ya descubiertas contra ssh/ftp/smb/http-basic (fase access)",
+    )
     parser.add_argument(
         "--domain", default=None,
         help="dominio base para probar vhosts/subdominios (ej. target.htb); equivale a HOPRECON_DOMAIN",
@@ -298,12 +342,12 @@ def main() -> None:
         if args.auto:
             pipeline_auto(
                 ip, args.model, force_enum=args.force_enum,
-                no_llm=args.no_llm, users_file=users_file,
+                no_llm=args.no_llm, users_file=users_file, no_access=args.no_access,
             )
         else:
             pipeline_fixed(
                 ip, args.model, force_enum=args.force_enum,
-                no_llm=args.no_llm, users_file=users_file,
+                no_llm=args.no_llm, users_file=users_file, no_access=args.no_access,
             )
 
 
